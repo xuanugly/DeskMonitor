@@ -1,0 +1,102 @@
+打包命令（Windows，在「重新打包」目录下执行）
+=========================================
+
+一、准备环境（只需一次）
+    python -m venv .venv
+    .venv\Scripts\activate
+    pip install PySide6 pyinstaller psutil
+
+    【务必用 Python 3.13】
+    实测用 Python 3.9 建的 venv 装好 PySide6 6.x 后，import QtCore 会报
+    "DLL load failed while importing QtCore: 找不到指定的程序"，打出来的 exe 也起不来。
+    venv 建好后先确认一句：
+        .venv\Scripts\python.exe -c "import sys; print(sys.version)"
+
+二、打包
+    python -m PyInstaller --noconfirm 系统监控.spec
+
+    产物：dist\系统监控.exe（单文件、无控制台、带图标）
+    打包约 60 秒。打完必须自检一遍（不用开窗口）：
+        .venv\Scripts\python.exe 自检.py --state ports-live
+
+    【别加 --clean】2026-11-03 实测：加 --clean 会卡死在清 build 那一步，
+    进程只剩 1 个线程、CPU 停在 7 秒、I/O 为 0，8 分钟没有任何输出，
+    build\系统监控 是空的。去掉 --clean 后 60 秒正常出包。
+    真需要彻底重建时，先停掉 exe，再手工删 build 和 dist 两个目录。
+
+    【自检脚本验的是 dist 里的新产物】它默认取 dist\系统监控.exe，
+    并打印出被验文件的路径+大小+时间，先看一眼那行是不是你刚打的时间。
+    以前这里写死的是部署位置的 exe，结果"打包成功、自检通过"验的却是上一版。
+    要验别处的 exe：自检.py --exe "路径\系统监控.exe"
+
+    【必须走 自检.py，别直接双击 exe 截屏】
+    --onefile 每次运行都会把 111.7MB 依赖解到 %TEMP%\_MEIxxxxx。
+    进程被强杀 / 用任务管理器结束时，这个目录不会自己删，
+    一天自检十几次就是 1.8GB 悄悄堆在 C 盘（2026-11-03 实测 17 个共 1.85GB）。
+    自检.py 做了两件事：把 TEMP 指到 D:\Temp\smoke，跑完主动扫掉本次的 _MEI*。
+
+三、开发时直接跑源码（不进打包流程）
+    cd ..\源码
+    ..\..\.venv\Scripts\python.exe monitor.py
+
+四、命令行参数
+    系统监控.exe --shot 输出.png --state expanded
+        离屏渲染一张界面图，不启动窗口。
+        --state 可选：expanded / collapsed / boost / eye /
+                      ports（假数据）/ ports-live（真实扫描）/ ports-idle / ports-empty /
+                      procs（假数据）/ procs-live（真实采集）/ procs-live-mem（真实采集 + 内存页）
+        --scroll 9999  配合 ports* 使用，直接把看板滚到最底部再截，用来验证滚动
+        用于改完 UI 快速看图，不用手动截图。
+
+    【--shot 不检查单实例互斥体】程序正在运行时也能截图，随时可用。
+
+五、这次打包用的原始命令（等价于上面的 spec）
+    pyinstaller --clean --noconfirm --onefile --noconsole ^
+      --name "系统监控" --icon icon.ico ^
+      --exclude-module PySide6.QtWebEngineCore ^
+      --exclude-module PySide6.QtWebEngineWidgets ^
+      --exclude-module PySide6.QtQml ^
+      --exclude-module PySide6.QtQuick ^
+      --exclude-module PySide6.QtQuickWidgets ^
+      --exclude-module PySide6.QtMultimedia ^
+      --exclude-module PySide6.QtPdf ^
+      --exclude-module PySide6.QtSql ^
+      --exclude-module PySide6.QtTest ^
+      --exclude-module PySide6.QtDesigner ^
+      --exclude-module PySide6.QtUiTools ^
+      --exclude-module tkinter ^
+      --exclude-module unittest ^
+      --exclude-module pydoc ^
+      ..\源码\monitor.py
+
+注意
+----
+1. 不要用 --console 打包正式版，否则启动会弹黑框。
+2. 一定要带 --onefile：依赖全打进单个文件，别人电脑无需装 Python。
+3. exe 首次运行会在自己所在目录写 config.json；放在不可写目录时会回落到
+   %APPDATA%\DeskMonitor\config.json。
+4. 改了 icon.png 后要重新生成 icon.ico：
+       python ..\源码\icon.py icon.ico
+5. exe 未做数字签名，首次运行可能被 SmartScreen 提示，点「更多信息 → 仍要运行」。
+
+六、别把 C 盘塞满（每天会涨 5~7GB 的三个来源）
+----------------------------------------------
+1) 单文件解包残留 %TEMP%\_MEIxxxxx   每个 111.7MB
+   → 用 自检.py；手工排查：
+     Get-ChildItem $env:TEMP -Directory -Filter "_MEI*" | Measure-Object
+   注意正在运行的那份删不掉（会报占用），只删已结束进程留下的。
+
+2) exe 被反复复制产生快照副本  %USERPROFILE%\.workbuddy\workspace\sessions
+   → 每次重打包/复制 45.5MB 的 exe，编辑器都会给被写文件存一份副本，
+     一轮 3~4 份 = 180MB。做法：开发期间只在 dist 里留一份，
+     确认没问题最后再一次性同步到「桌面\codebuddy\系统监控\系统监控.exe」等部署位置。
+     定期清理：保留最近一天即可。
+
+3) 回收站堆积
+   → 反复删旧 exe / 旧 pkg 会一直留着，隔几天清一次：
+     Clear-RecycleBin -DriveLetter C -Force
+     （若报"系统找不到指定的文件"，说明有孤儿条目，见 五 里的清理方式）
+
+自检/清理一次到位：
+    .venv\Scripts\python.exe 自检.py --state ports-live
+    Clear-RecycleBin -DriveLetter C -Force

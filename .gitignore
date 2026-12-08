@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# PyInstaller 构建产物（exe 单独提交在根目录，中间产物不入库）
+build/
+dist/
+*.manifest
+
+# 运行时生成的个人配置（端口关注列表、窗口位置等）
+config.json
+源码/config.json
+
+# 临时与诊断
+_diag/
+*.log
+*.tmp
+
+# 安装包：由 GitHub Releases 提供，不入库（否则 clone 要多背 38MB）
+/系统监控.exe
+
+# Windows
+Thumbs.db
+desktop.ini
+*.lnk
