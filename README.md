@@ -59,7 +59,7 @@
 
 ## 快速开始
 
-1. 点右侧的 **[Releases](../../releases/latest)**，下载最新版的 `系统监控.exe`（约 38 MB，单文件，**不需要安装 Python 或任何运行库**）
+1. 点右侧的 **[Releases](../../releases/latest)**，下载最新版的 `DeskMonitor.exe`（约 38 MB，单文件，**不需要安装 Python 或任何运行库**）
 2. 双击运行。首次启动若被 SmartScreen 拦下（未签名 exe 的通病），点「更多信息 → 仍要运行」
 3. 它会贴在屏幕右边缘，收成一根细条；鼠标移上去展开
 
