@@ -46,6 +46,11 @@ ACCENT = {
     "up": QColor("#34D399"),
     "down": QColor("#FB7185"),
     "ext": QColor("#5EEAD4"),
+    # 每日待办：昨天没做完 = 琥珀（提醒但不刺眼）；到点事件 = 紫（和待办面板一致）；
+    # 周五汇总 = 天蓝（和端口卡的青/绿分开，一眼知道是"周报"那件事）
+    "todo_yesterday": QColor("#FBBF24"),
+    "todo_event": QColor("#A78BFA"),
+    "todo_weekly": QColor("#38BDF8"),
 }
 
 
@@ -81,7 +86,11 @@ class EventToast(QWidget):
         self.accent = ACCENT.get(self.kind, ACCENT["up"])
         self._on_click = on_click
 
-        self._total = 6.5 if self.kind != "ext" else 7.5
+        # 待办三类卡信息少一个"消化的过程"，多留一点阅读时间
+        self._total = (
+            8.0 if self.kind in ("todo_yesterday", "todo_event", "todo_weekly")
+            else (6.5 if self.kind != "ext" else 7.5)
+        )
         self._left = self._total
         self._t = 0.0
         self._phase = "in"            # in / show / out
@@ -186,10 +195,12 @@ class EventToast(QWidget):
         if self._close_rect.contains(event.position()):
             self.dismiss()
             return
-        # 点卡片正文 = 打开端口面板（想追根究底的时候一步到位）
-        if self._on_click is not None:
+        # 点卡片正文：事件卡带 on_click 的走自己的跳转（如打开待办面板并定位日期、
+        # 打开端口面板）；没带的回退到 stack 的默认回调 —— 老端口卡行为不变。
+        handler = self.ev.get("on_click") or self._on_click
+        if handler is not None:
             try:
-                self._on_click()
+                handler()
             except Exception:
                 pass
         self.dismiss()
@@ -224,6 +235,37 @@ class EventToast(QWidget):
             p.drawLine(QPointF(cx, cy - 6.5), QPointF(cx, cy + 6.5))
             p.drawLine(QPointF(cx - 5.0, cy + 1.4), QPointF(cx, cy + 6.5))
             p.drawLine(QPointF(cx + 5.0, cy + 1.4), QPointF(cx, cy + 6.5))
+        elif self.kind == "todo_yesterday":
+            # 待办方框 + 一个勾：昨天没做完，今天接着做
+            p.drawRoundedRect(QRectF(cx - 5.4, cy - 5.4, 10.8, 10.8), 2.8, 2.8)
+            chk = QPainterPath()
+            chk.moveTo(cx - 2.8, cy + 0.2)
+            chk.lineTo(cx - 0.8, cy + 2.3)
+            chk.lineTo(cx + 3.1, cy - 2.4)
+            p.drawPath(chk)
+        elif self.kind == "todo_weekly":
+            # 清单：左侧一个小勾 + 三条横线（周五汇总本周记录）
+            chk = QPainterPath()
+            chk.moveTo(cx - 5.6, cy - 3.7)
+            chk.lineTo(cx - 4.1, cy - 2.2)
+            chk.lineTo(cx - 1.5, cy - 5.2)
+            p.drawPath(chk)
+            p.drawLine(QPointF(cx + 0.8, cy - 3.7), QPointF(cx + 6.2, cy - 3.7))
+            p.drawLine(QPointF(cx - 5.6, cy + 0.5), QPointF(cx + 6.2, cy + 0.5))
+            p.drawLine(QPointF(cx - 5.6, cy + 4.5), QPointF(cx + 6.2, cy + 4.5))
+        elif self.kind == "todo_event":
+            # 小铃铛：一句提醒到点了
+            bell = QPainterPath()
+            bell.moveTo(cx - 4.8, cy + 2.7)
+            bell.lineTo(cx - 3.6, cy + 0.9)
+            bell.lineTo(cx - 3.6, cy - 1.7)
+            bell.cubicTo(cx - 3.6, cy - 5.4, cx - 1.9, cy - 6.7, cx, cy - 6.7)
+            bell.cubicTo(cx + 1.9, cy - 6.7, cx + 3.6, cy - 5.4, cx + 3.6, cy - 1.7)
+            bell.lineTo(cx + 3.6, cy + 0.9)
+            bell.lineTo(cx + 4.8, cy + 2.7)
+            bell.closeSubpath()
+            p.drawPath(bell)
+            p.drawArc(QRectF(cx - 1.7, cy + 2.6, 3.4, 3.2), 180 * 16, 180 * 16)
         else:
             # 左边一个"本机"的括号，一支箭头从右边扎进去 = 别人的连接进来了
             p.drawLine(QPointF(cx - 5.6, cy - 6.2), QPointF(cx - 5.6, cy + 6.2))
@@ -234,6 +276,12 @@ class EventToast(QWidget):
             p.drawLine(QPointF(cx + 2.6, cy + 4.4), QPointF(cx - 1.4, cy))
 
     def _title_sub(self) -> tuple[str, str]:
+        if self.kind in ("todo_yesterday", "todo_event", "todo_weekly"):
+            # 待办三类卡的文案由 monitor._check_todos 给全，这里不做二次拼装
+            return (
+                str(self.ev.get("title", "") or ""),
+                str(self.ev.get("sub", "") or ""),
+            )
         port = self.ev.get("port", 0)
         label = self.ev.get("label") or ""
         proc = self.ev.get("proc") or ""

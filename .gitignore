@@ -14,6 +14,8 @@ dist/
 # 运行时生成的个人配置（端口关注列表、窗口位置等）
 config.json
 源码/config.json
+todo.json
+源码/todo.json
 
 # 临时与诊断
 _diag/

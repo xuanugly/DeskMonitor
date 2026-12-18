@@ -19,6 +19,7 @@ from collections import deque
 import eyecare
 import memtrend
 import ports
+import todo
 from eventtoast import EventToastStack
 from eyecare import (
     REMIND_H,
@@ -65,6 +66,7 @@ from ports import summary as ports_summary
 from porteve import PortWatcher
 from proctop import ProcTopPanel
 from sensors import Sampler, human_bytes, human_speed, human_uptime
+from todopanel import TodoPanel
 from toast import TOAST_H, BoostToast, human_amount
 
 # ---------------------------------------------------------------- 路径与配置
@@ -127,6 +129,7 @@ DISK_TOP = CHART_TOP + CHART_H + 10
 DISK_BLOCK_H = 28                 # 磁盘压成一行：所有分区横向平分，不再一盘一行
 DISK_GAP = 24                     # 磁盘组间距（放不下会压缩，下限 8）
 SVC_H = 34                      # 端口与服务入口行
+TODO_H = 34                     # 每日待办入口行
 GPU_H = 36                      # 显卡行：型号 / 温度 · 利用率 / 显存条
 ACTION_H = 34
 FOOTER_H = 14                     # 单行：运行时长 + 电量（网速已挪到曲线右端）
@@ -381,6 +384,12 @@ class MonitorWidget(QWidget):
     def __init__(self, sampler_enabled: bool = True) -> None:
         super().__init__()
         self.cfg = self._load_config()
+        # 预载待办缓存：之后 paintEvent 里的 todo.summary() 只读内存，不把
+        # 磁盘 IO 带进 16ms 一次的绘制循环（读失败/无文件都会当空数据）
+        try:
+            todo.load()
+        except Exception:
+            pass
         self.font_ui = _pick_font(["Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"])
         self.font_num = _pick_font(["Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI"])
 
@@ -456,6 +465,7 @@ class MonitorWidget(QWidget):
         self.reminder: RestReminder | None = None
         self.boost_toast: BoostToast | None = None
         self.port_panel: PortPanel | None = None
+        self.todo_panel: TodoPanel | None = None
         self.proc_panel: ProcTopPanel | None = None
         self.port_sum: dict | None = None      # {"running", "total", "focus_up"}，驱动服务行
         # 端口事件：后台线程算差集，右下角弹卡（启动 / 断开 / 外部连入）
@@ -515,9 +525,17 @@ class MonitorWidget(QWidget):
         self.tray.show()
 
         self.poller: Poller | None = None
+        # 每日待办：20 秒巡一次「昨天没做完」与「今天到点的事件」。
+        # 只挂在一个定时器上，别在 paint 里做 —— 提醒是副作用，绘制必须纯。
+        self._todo_timer = QTimer(self)
+        self._todo_timer.setInterval(20000)
+        self._todo_timer.timeout.connect(self._check_todos)
         if sampler_enabled:
             self._start_polling()
             self._start_port_watch()
+            self._todo_timer.start()
+            # 等 UI 起来再巡第一遍：启动同时弹卡会和首次展开动画打架
+            QTimer.singleShot(2000, self._check_todos)
 
         self.anim = QTimer(self)
         self.anim.timeout.connect(self._tick)
@@ -588,7 +606,8 @@ class MonitorWidget(QWidget):
         gpu_top = disks_bottom + 8
         gpu_h = GPU_H if gpu_on else 0
         svc_top = gpu_top + gpu_h + (10 if gpu_on else 2)
-        actions_top = svc_top + SVC_H + 10
+        todo_top = svc_top + SVC_H + 8
+        actions_top = todo_top + TODO_H + 10
         footer_top = actions_top + ACTION_H + 10
         return {
             "n": n,
@@ -596,6 +615,7 @@ class MonitorWidget(QWidget):
             "gpu_top": gpu_top,
             "gpu_h": gpu_h,
             "svc_top": svc_top,
+            "todo_top": todo_top,
             "actions_top": actions_top,
             "footer_top": footer_top,
             "card_h": footer_top + FOOTER_H + BOTTOM_PAD,
@@ -762,7 +782,7 @@ class MonitorWidget(QWidget):
         """
         if self._under_cursor():
             return True
-        for panel in (self.port_panel, self.eye_panel, self.proc_panel):
+        for panel in (self.port_panel, self.eye_panel, self.proc_panel, self.todo_panel):
             if panel is not None and panel.isVisible():
                 try:
                     if panel.hovered():
@@ -798,6 +818,8 @@ class MonitorWidget(QWidget):
             self.port_panel.dismiss()
         if self.proc_panel is not None and self.proc_panel.isVisible():
             self.proc_panel.dismiss()
+        if self.todo_panel is not None and self.todo_panel.isVisible():
+            self.todo_panel.dismiss()
         self._start_spread(0.0, TUCK_MS, EASE_TUCK)
 
     def _watch_hover(self) -> None:
@@ -951,6 +973,14 @@ class MonitorWidget(QWidget):
         self.act_ports.triggered.connect(self._toggle_port_panel)
         self.menu.addAction(self.act_ports)
 
+        # ---- 每日待办 ----
+        self.act_todo = QAction("每日待办…", self)
+        self.act_todo.triggered.connect(lambda: self._toggle_todo_panel())
+        self.menu.addAction(self.act_todo)
+        self.act_copy_week = QAction("复制本周待办（给 AI）", self)
+        self.act_copy_week.triggered.connect(lambda: self._copy_week_todos())
+        self.menu.addAction(self.act_copy_week)
+
         # ---- 外观 ----
         look_menu = self.menu.addMenu("外观")
         look_menu.setStyleSheet(qss)
@@ -1067,6 +1097,14 @@ class MonitorWidget(QWidget):
         a_ports = QAction("端口与服务…", self)
         a_ports.triggered.connect(self._toggle_port_panel)
         self._tray_menu.addAction(a_ports)
+        a_todo = QAction("每日待办…", self)
+        # 用 lambda 接：triggered 会带一个 checked=False，直接接 _toggle_todo_panel
+        # 会被当成 day 参数传进去
+        a_todo.triggered.connect(lambda: self._toggle_todo_panel())
+        self._tray_menu.addAction(a_todo)
+        a_copy_week = QAction("复制本周待办（给 AI）", self)
+        a_copy_week.triggered.connect(lambda: self._copy_week_todos())
+        self._tray_menu.addAction(a_copy_week)
         self._tray_menu.addSeparator()
         a_quit2 = QAction("退出", self)
         a_quit2.triggered.connect(self._quit)
@@ -1213,8 +1251,11 @@ class MonitorWidget(QWidget):
             self.boost_toast.close()
         if self.port_panel is not None:
             self.port_panel.shutdown()
+        if self.todo_panel is not None:
+            self.todo_panel.shutdown()
         if self.proc_panel is not None:
             self.proc_panel.shutdown()
+        self._todo_timer.stop()
         self.tray.hide()
         QApplication.quit()
 
@@ -1368,6 +1409,118 @@ class MonitorWidget(QWidget):
         # 面板打开时会自己扫一次；这里跟着同步一次，让主面板那行数字马上对齐，
         # 不用等到下一个 4 秒周期（端口表已预热，这次调用约 2ms）
         QTimer.singleShot(1200, self._sync_port_sum)
+
+    def _toggle_todo_panel(self, day: str | None = None) -> None:
+        if self.todo_panel is not None and self.todo_panel.isVisible():
+            if day is None or day == self.todo_panel.selected_day():
+                self.todo_panel.dismiss()
+                return
+            # 面板已经开着，但提醒卡指定了别的日期：直接翻到那一天
+            self.todo_panel.set_day(day)
+            self.todo_panel.raise_()
+            return
+        if self.todo_panel is None:
+            self.todo_panel = TodoPanel()
+            self.todo_panel.closed.connect(self._on_todo_panel_closed)
+            self.todo_panel.set_keep_alive(self._under_cursor)
+            self.todo_panel.set_changed(self._on_todo_changed)
+        side = "left" if self.cfg.get("side") != "left" else "right"
+        self.todo_panel.open_at(self.frameGeometry(), side, day=day)
+        self._collapse_timer.stop()
+        self._away_since = time.perf_counter()
+
+    def _on_todo_panel_closed(self) -> None:
+        if not self._under_cursor():
+            self._collapse_later()
+
+    def _on_todo_changed(self) -> None:
+        """待办面板改了数据：主面板入口行的状态文字跟着刷新。"""
+        self.update()
+
+    def _open_todo_from_toast(self, day: str | None = None) -> None:
+        """提醒卡被点了：打开待办面板并定位到那天。"""
+        if self.todo_panel is not None and self.todo_panel.isVisible():
+            if day:
+                self.todo_panel.set_day(day)
+            self.todo_panel.raise_()
+            return
+        self._toggle_todo_panel(day)
+
+    def _copy_week_todos(self) -> None:
+        """托盘 / 右键菜单：把本周（今天所在周，周一→周日）的记录复制成 Markdown。
+
+        和面板底部「复制本周」用同一个 todo.week_markdown()：同一段文本，不管
+        从哪触发粘贴出去都一样；空周不动剪贴板，只弹托盘气泡告知。
+        """
+        try:
+            md = todo.week_markdown()
+        except Exception:
+            md = ""
+        if md:
+            try:
+                QGuiApplication.clipboard().setText(md)
+                todo.mark_week_copied()         # 只标记今天所在周；标记后本周五不再提醒
+            except Exception:
+                pass
+            self._notify("已复制本周待办", "直接粘贴给 AI 即可")
+        else:
+            self._notify("每日待办", "这一周还没有记录")
+
+    def _check_todos(self) -> None:
+        """20 秒巡一次：昨天没完成提醒（每天一次）+ 今天到点的事件提醒（每项一次）。"""
+        now = time.time()
+        today = todo.today_str(now)
+        try:
+            res = todo.take_yesterday_reminder(now)
+            if res:
+                yday, items = res
+                texts = " · ".join(str(it.get("text", "")) for it in items[:3])
+                if len(items) > 3:
+                    texts += f" 等共 {len(items)} 件"
+                self._show_event_toast(
+                    {
+                        "kind": "todo_yesterday",
+                        "title": f"昨天还有 {len(items)} 件没完成",
+                        "sub": texts,
+                        "ts": now,
+                        "day": today,
+                        "on_click": lambda d=today: self._open_todo_from_toast(d),
+                    }
+                )
+            events = todo.due_events(now)
+            for ev in events[:3]:
+                text = str(ev.get("text", ""))
+                tval = str(ev.get("time", "") or "")
+                day = str(ev.get("day") or today)
+                self._show_event_toast(
+                    {
+                        "kind": "todo_event",
+                        "title": f"提醒 · {text}",
+                        "sub": f"{tval} · 今日提醒" if tval else "今日提醒",
+                        "ts": now,
+                        "day": day,
+                        "on_click": lambda d=day: self._open_todo_from_toast(d),
+                    }
+                )
+            # 周五 17:00 之后：本周有记录且还没提醒/复制过 → 天蓝卡，点一下直接复制给 AI
+            weekly = todo.take_weekly_reminder(now)
+            if weekly:
+                self._show_event_toast(
+                    {
+                        "kind": "todo_weekly",
+                        "title": f"周五了 · 本周有 {weekly['total']} 条记录",
+                        "sub": (
+                            f"已完成 {weekly['done']} · 未完成 {weekly['pending']}"
+                            " · 点一下复制发给 AI"
+                        ),
+                        "ts": now,
+                        "on_click": self._copy_week_todos,
+                    }
+                )
+        except Exception:
+            # 提醒通道绝不能让主程序崩：坏数据/磁盘错都静默跳过
+            pass
+        self.update()
 
     def _sync_port_sum(self) -> None:
         try:
@@ -1980,6 +2133,10 @@ class MonitorWidget(QWidget):
                 origin.x() + PAD, origin.y() + m["svc_top"],
                 CARD_W - 2 * PAD, SVC_H,
             ),
+            "todo": QRectF(
+                origin.x() + PAD, origin.y() + m["todo_top"],
+                CARD_W - 2 * PAD, TODO_H,
+            ),
             # CPU / 内存两个环：点开进程占用。环心 = PAD + RING_R + 12（左）
             "ring_cpu": QRectF(
                 origin.x() + PAD + 12, origin.y() + RING_CY - RING_R,
@@ -2021,6 +2178,9 @@ class MonitorWidget(QWidget):
             return
         if hit == "svc":
             self._toggle_port_panel()
+            return
+        if hit == "todo":
+            self._toggle_todo_panel()
             return
         if hit in ("ring_cpu", "ring_mem"):
             self._toggle_proc_panel("cpu" if hit == "ring_cpu" else "mem")
@@ -2223,6 +2383,7 @@ class MonitorWidget(QWidget):
         self._paint_disks(p)
         self._paint_gpu(p)
         self._paint_service(p)
+        self._paint_todo(p)
         self._paint_actions(p)
         self._paint_footer(p)
         p.restore()
@@ -3043,9 +3204,9 @@ class MonitorWidget(QWidget):
         else:
             right, rcolor = f"{running} 个在跑", QColor(DISK_C1)
 
-        # 右侧留 18px 给箭头，文字右对齐到箭头左边
+        # 右侧留 24px：状态文字右对齐到箭头左边 24px，和箭头留 ≥6px 空气
         self._text(
-            p, x + w - 18 - 92, top, right, 9.5, rcolor, QFont.Medium, 0.2,
+            p, x + w - 24 - 92, top, right, 9.5, rcolor, QFont.Medium, 0.2,
             Qt.AlignRight, width=92, height=SVC_H,
         )
 
@@ -3069,6 +3230,76 @@ class MonitorWidget(QWidget):
         p.setBrush(color)
         p.drawEllipse(QPointF(r.left() + 3.4, cy - 3.2), 1.1, 1.1)
         p.drawEllipse(QPointF(r.left() + 3.4, cy + 3.2), 1.1, 1.1)
+
+    def _paint_todo(self, p: QPainter) -> None:
+        """「每日待办」入口行。
+
+        行尾只说一句结论：昨天没做完 > 今天还没记 > 今天全做完 > 完成进度。
+        昨天缺口的优先级最高 —— 那是唯一需要"今天马上处理"的状态。
+        数据走 todo.summary()（纯内存缓存），绘制路径不读盘。
+        """
+        m = self._metrics(self._disk_n)
+        top = m["todo_top"]
+        x, w = PAD, CARD_W - 2 * PAD
+        hovered = self._hover_btn == "todo"
+        try:
+            summ = todo.summary()
+        except Exception:
+            summ = {
+                "today_done": 0, "today_total": 0,
+                "yday_pending": 0, "yday_dismissed": False,
+            }
+        done = int(summ.get("today_done") or 0)
+        total = int(summ.get("today_total") or 0)
+        yday = int(summ.get("yday_pending") or 0)
+        dismissed = bool(summ.get("yday_dismissed"))
+        has_items = total > 0
+
+        p.setPen(QPen(QColor(255, 255, 255, 26 if hovered else 18), 1))
+        p.setBrush(QColor(255, 255, 255, 18 if hovered else 10))
+        p.drawRoundedRect(QRectF(x, top, w, TODO_H), 10, 10)
+
+        # 图标：圆角方框 + 勾。今天有记录 = 紫（待办主色），空 = 暗白
+        if has_items:
+            icon_color = QColor(167, 139, 250).lighter(112) if hovered else QColor(167, 139, 250)
+        else:
+            icon_color = QColor(255, 255, 255, 190 if hovered else 150)
+        self._draw_todo_icon(p, x + 13, top + TODO_H / 2, icon_color)
+
+        self._text(
+            p, x + 33, top, "每日待办", 10.5, TEXT_HI if hovered else TEXT_MID,
+            QFont.DemiBold, 0.2, Qt.AlignLeft, width=92, height=TODO_H,
+        )
+
+        if yday > 0 and not dismissed:
+            right, rcolor = f"昨天 {yday} 件未完成", QColor("#FBBF24")
+        elif total == 0:
+            right, rcolor = "还没记录", TEXT_LOW
+        elif done >= total:
+            right, rcolor = "全部完成", QColor("#34D399")
+        else:
+            right, rcolor = f"{done}/{total}", QColor("#C4B5FD")
+
+        self._text(
+            p, x + w - 24 - 100, top, right, 9.5, rcolor, QFont.Medium, 0.2,
+            Qt.AlignRight, width=100, height=TODO_H,
+        )
+
+        chev = QColor(255, 255, 255, 190) if hovered else QColor(255, 255, 255, 110)
+        p.setPen(QPen(chev, 1.4, Qt.SolidLine, Qt.RoundCap))
+        cx, cy = x + w - 12, top + TODO_H / 2
+        p.drawLine(QPointF(cx - 2.2, cy - 3.8), QPointF(cx + 1.8, cy))
+        p.drawLine(QPointF(cx + 1.8, cy), QPointF(cx - 2.2, cy + 3.8))
+
+    def _draw_todo_icon(self, p: QPainter, cx: float, cy: float, color: QColor) -> None:
+        """13px 的待办图标：一个圆角方框 + 里面一个勾。"""
+        r = QRectF(cx - 6.5, cy - 6.5, 13, 13)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(color, 1.25))
+        p.drawRoundedRect(r, 3.4, 3.4)
+        p.setPen(QPen(color, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(cx - 3.2, cy + 0.2), QPointF(cx - 0.8, cy + 2.6))
+        p.drawLine(QPointF(cx - 0.8, cy + 2.6), QPointF(cx + 3.6, cy - 2.6))
 
     def _paint_actions(self, p: QPainter) -> None:
         rects = self._btn_rects()
@@ -3403,6 +3634,106 @@ def _shoot_ports(path: str, mode: str = "ports", scroll: float = 0.0) -> None:
     panel.shutdown()
 
 
+def _mock_todo(state: str) -> tuple[dict, dict, str, str]:
+    """给 --shot 用的待办 mock：(days, meta, 选中日期, 输入模式)。
+
+    日期全部相对"真实今天"现算，截图才永远落在今天/昨天/3 天前，
+    不会因为过几天再跑就变成"很久以前"。
+    """
+    today = todo.today_str()
+    yday = todo.shift_day(today, -1)
+    hist = todo.shift_day(today, -3)
+    base = time.time()
+
+    def it(idx: int, text: str, kind: str = "todo", time_s: str = "",
+           done: bool = False) -> dict:
+        return {
+            "id": f"m{idx}",
+            "text": text,
+            "done": done,
+            "kind": kind,
+            "time": time_s,
+            "created": base + idx,
+            "done_at": base + idx if done else 0.0,
+            "notified": False,
+        }
+
+    meta = {"yesterday_reminded": today, "carry_dismissed": ""}
+    if state == "todo-history":
+        days = {
+            hist: [
+                it(1, "把旧照片归档到移动硬盘"),
+                it(2, "交水电费", done=True),
+            ]
+        }
+        return days, meta, hist, "todo"
+    if state == "todo-empty":
+        return {}, meta, today, "todo"
+    if state == "todo-remind":
+        days = {
+            today: [
+                it(1, "写周报：本周进度与下周计划"),
+                it(2, "交房租", "event", "20:00"),
+            ],
+            yday: [it(3, "补昨天的接口文档")],
+        }
+        return days, meta, today, "event"
+    # 默认 "todo"：今天 5 条（3 未完成，含 1 个 14:30 提醒 + 1 个全天提醒；2 已完成）
+    # 昨天 2 条未完成 → 横幅、进度环 2/5、已完成分区一张图全看到
+    days = {
+        today: [
+            it(1, "写周报：本周进度与下周计划"),
+            it(2, "和产品对一下待办面板的提醒文案", "event", "14:30"),
+            it(3, "整理桌面截图文件夹", "event", ""),
+            it(4, "修复端口面板滚动条", done=True),
+            it(5, "回复客户邮件", done=True),
+        ],
+        yday: [
+            it(6, "补昨天的接口文档"),
+            it(7, "预约体检"),
+        ],
+    }
+    return days, meta, today, "todo"
+
+
+def _shoot_todo(path: str, state: str) -> None:
+    """离屏渲染待办面板：只用 mock 数据，绝不碰真实 todo.json。"""
+    import tempfile
+
+    scale = 1
+    name = state
+    if name.endswith("-2x"):
+        scale = 2
+        name = name[:-3]
+
+    # 数据路径切到临时文件：就算后续误触发 save 也写不到真实数据上
+    todo.set_data_path(os.path.join(tempfile.gettempdir(), "deskmonitor_todo_shot.json"))
+    days, meta, day, mode = _mock_todo(name)
+
+    panel = TodoPanel()
+    panel.set_data(days, meta, day=day, mode=mode)
+    size = panel.size()
+    pm = QPixmap(size)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    wall = QLinearGradient(0, 0, size.width(), size.height())
+    wall.setColorAt(0.0, QColor("#3a4a63"))
+    wall.setColorAt(0.5, QColor("#26313f"))
+    wall.setColorAt(1.0, QColor("#171e28"))
+    painter.fillRect(QRectF(0, 0, size.width(), size.height()), wall)
+    painter.end()
+    panel.render(pm)
+    if scale > 1:
+        big = pm.scaled(
+            size.width() * scale, size.height() * scale,
+            Qt.KeepAspectRatio, Qt.SmoothTransformation,
+        )
+        big.save(path)
+    else:
+        pm.save(path)
+    panel.shutdown()
+
+
 def _shoot_proc(path: str, mode: str = "proc") -> None:
     """离屏渲染进程面板：mock 用来看版式，-live 连真实数据一起验采集。"""
     if mode.startswith("procs-live"):
@@ -3437,6 +3768,9 @@ def _shoot(path: str, state: str, scroll: float = 0.0) -> None:
         return
     if state.startswith("proc"):
         _shoot_proc(path, state)
+        return
+    if state.startswith("todo"):
+        _shoot_todo(path, state)
         return
     w = _mock_widget()
     w.phase = 0.35
