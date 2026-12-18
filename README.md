@@ -4,7 +4,7 @@
 
 全自绘界面（PySide6 / QPainter，不用任何 QSS 主题和第三方控件），单文件绿色版，拷到别的 Windows 电脑上直接能跑。
 
-![主面板](https://gcore.jsdelivr.net/gh/xuanugly/DeskMonitor@v1.1.0/%E9%A2%84%E8%A7%88/32-%E4%B8%BB%E9%9D%A2%E6%9D%BF-%E5%9C%86%E7%8E%AF%E4%B8%89%E5%B1%82.png)
+![主面板](https://gcore.jsdelivr.net/gh/xuanugly/DeskMonitor@main/%E9%A2%84%E8%A7%88/32-%E4%B8%BB%E9%9D%A2%E6%9D%BF-%E5%9C%86%E7%8E%AF%E4%B8%89%E5%B1%82.png)
 
 ---
 
@@ -23,7 +23,7 @@
 - 出站流量不会被误算进来：微信、浏览器随时在访问外网 80 端口，本地端口号是随机的、对端端口才是 80 —— 这类不会被算到你的 80 头上。
 - 端口按来源自动分成 `我的项目` / `开发工具` / `系统与其它` 三组，可折叠；没启动的关注端口压成一行，不占地方。
 
-![端口面板](https://gcore.jsdelivr.net/gh/xuanugly/DeskMonitor@v1.1.0/%E9%A2%84%E8%A7%88/33-%E7%AB%AF%E5%8F%A3%E9%9D%A2%E6%9D%BF-%E5%88%86%E7%BB%84%E6%8A%98%E5%8F%A0.png)
+![端口面板](https://gcore.jsdelivr.net/gh/xuanugly/DeskMonitor@main/%E9%A2%84%E8%A7%88/33-%E7%AB%AF%E5%8F%A3%E9%9D%A2%E6%9D%BF-%E5%88%86%E7%BB%84%E6%8A%98%E5%8F%A0.png)
 
 ---
 
@@ -58,8 +58,9 @@
 - **一键复制本周给 AI**：面板底部「复制本周」（历史周变「复制该周」）或托盘/右键菜单「复制本周待办（给 AI）」，把周一→周日的记录复制成 Markdown（含 `- [x]` / `- [ ]` 与统计），直接粘贴给 AI 总结周报
 - **周五 17:00 自动提醒**：周五 17:00 后若本周有记录且还没复制过，右下角弹天蓝卡「周五了 · 本周有 N 条记录」，点一下直接复制本周 Markdown；每周只提醒一次
 - 数据存 `todo.json`，原子写入、损坏文件容错；右键行可 `标记完成 / 顺延到明天 / 删除`
+- 面板固定 580 高，条目多时列表内滚动（右侧 4px 滚动条可拖、点轨道跳转、新增后自动滚到底）
 
-![每日待办](https://gcore.jsdelivr.net/gh/xuanugly/DeskMonitor@v1.1.0/%E9%A2%84%E8%A7%88/35-%E6%AF%8F%E6%97%A5%E5%BE%85%E5%8A%9E%E9%9D%A2%E6%9D%BF.png)
+![每日待办](https://gcore.jsdelivr.net/gh/xuanugly/DeskMonitor@main/%E9%A2%84%E8%A7%88/35-%E6%AF%8F%E6%97%A5%E5%BE%85%E5%8A%9E%E9%9D%A2%E6%9D%BF.png)
 
 ### 其他
 

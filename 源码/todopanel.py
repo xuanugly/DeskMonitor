@@ -69,6 +69,7 @@ ROW_H = 42
 SEC_H = 24
 EMPTY_H = 148
 COMPOSER_H = 104           # 底部输入区总高（含顶部 hairline）
+PANEL_H = 580              # 面板固定高度：条目再多也在列表区内滚动，卡片不长高
 INPUT_H = 36
 SCROLL_STEP = 48.0
 
@@ -155,7 +156,7 @@ class TodoPanel(QWidget):
         # ---- 状态 ----------------------------------------------------
         self._day: str = todo.today_str()
         self._mode: str = "todo"          # todo / event
-        self._h: int = 520
+        self._h: int = PANEL_H
         self._side = "left"
         self._anchor = QRectF(0, 0, 0, 0)
         self._appear = 0.0
@@ -178,6 +179,8 @@ class TodoPanel(QWidget):
         self._view_h: float = 300.0
         self._scroll: float = 0.0
         self._scroll_max: float = 0.0
+        self._scroll_drag: bool = False     # 正在拖滚动条滑块
+        self._scroll_grab: float = 0.0      # 抓点相对滑块顶端的偏移
         self._banner_count: int = 0
         self._yday: str = todo.shift_day(todo.today_str(), -1)
 
@@ -440,6 +443,7 @@ class TodoPanel(QWidget):
             or self._under_cursor()
             or self._keep_alive_hit()
             or self._menu_open
+            or self._scroll_drag
         ):
             self._last_hover = now
         elif now - self._last_hover > 3.2 and not self._closing:
@@ -544,6 +548,12 @@ class TodoPanel(QWidget):
                 return ("carry", "")
             if self._rect_carry_x().contains(pos):
                 return ("carry_x", "")
+        # 滚动条优先于列表行：它压在列表视口右缘，不能被当成行/删除热区
+        geo = self._scrollbar_geom()
+        if geo is not None:
+            track, _thumb = geo
+            if track.adjusted(-3, 0, 3, 0).contains(pos):
+                return ("scrollbar", "")
         # 待办列表（裁剪在视口里，命中也要按视口来）
         vr = QRectF(0, self._list_top, PANEL_W, self._view_h)
         if vr.contains(pos):
@@ -572,6 +582,11 @@ class TodoPanel(QWidget):
     # ================================================================ 鼠标 / 键盘
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._scroll_drag:
+            if event.buttons() & Qt.LeftButton:
+                self._drag_scroll_to(event.position().y())
+                return
+            self._scroll_drag = False
         pos = event.position()
         kind, data = self._hit(pos)
         if kind in ("row", "check", "del"):
@@ -584,13 +599,16 @@ class TodoPanel(QWidget):
             self._hit_kind = kind
             self._hit_data = data
             if kind in ("close", "today", "prev", "next", "cell", "carry",
-                        "carry_x", "check", "del", "add", "mode", "copy_week"):
+                        "carry_x", "check", "del", "add", "mode", "copy_week",
+                        "scrollbar"):
                 self.setCursor(Qt.PointingHandCursor)
             else:
                 self.setCursor(Qt.ArrowCursor)
             self.update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._scroll_drag:
+            return
         if self._hit_kind or self._hit_data or self._hover_id:
             self._hit_kind = ""
             self._hit_data = ""
@@ -649,6 +667,8 @@ class TodoPanel(QWidget):
             self._submit()
         elif kind == "copy_week":
             self._copy_week()
+        elif kind == "scrollbar":
+            self._begin_scroll_drag(pos)
         elif kind == "":
             # 点在输入框外框的留白上也算点了输入框（外框是我们自绘的，不是 QLineEdit）
             fr = QRectF(
@@ -657,6 +677,18 @@ class TodoPanel(QWidget):
             )
             if fr.contains(pos):
                 self._edit.setFocus()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._scroll_drag:
+            self._scroll_drag = False
+            self._last_hover = time.monotonic()
+            self.setCursor(
+                Qt.PointingHandCursor if self._hit_kind == "scrollbar"
+                else Qt.ArrowCursor
+            )
+            self.update()
+            return
+        super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key_Escape:
@@ -818,9 +850,10 @@ class TodoPanel(QWidget):
         self._edit.clear()
         if mode == "event":
             self._time_edit.clear()
-        self._scroll = 0.0
         self._last_hover = time.monotonic()
         self._rebuild()
+        # 新增后滚到底：新条目追加在未完成段末尾，滚到底部才看得见（没溢出时 = 0）
+        self._scroll = self._scroll_max
         self._notify_changed()
         self._edit.setFocus()
         self.update()
@@ -882,24 +915,27 @@ class TodoPanel(QWidget):
         self._relayout()
 
     def _max_h(self) -> int:
+        """面板固定高度（设计 PANEL_H=580）：矮屏按可用高度收缩，绝不顶出屏幕。"""
         try:
             scr = QGuiApplication.primaryScreen().availableGeometry()
-            return max(360, min(620, int(scr.height()) - 48))
+            return max(360, min(PANEL_H, int(scr.height()) - 48))
         except Exception:
-            return 620
+            return PANEL_H
 
     def _relayout(self) -> None:
         self._list_top = float(
             BANNER_TOP + BANNER_H + 10 if self._banner_count > 0 else WEEK_BOTTOM + 8
         )
-        avail = max(100.0, self._max_h() - self._list_top - COMPOSER_H)
-        view_h = min(self._list_nat, avail)
-        self._view_h = float(view_h)
-        self._scroll_max = float(max(0.0, self._list_nat - view_h))
+        # 固定高度：不再随条目数 / 空状态 / 横幅有无变高变矮。
+        # 横幅出现时只是把列表视口压矮 44px，卡片总高不变。
+        new_h = self._max_h()
+        resized = new_h != self._h
+        if resized:
+            self._h = new_h
+            self.resize(PANEL_W, new_h)
+        self._view_h = float(max(80, self._h - self._list_top - COMPOSER_H))
+        self._scroll_max = float(max(0.0, self._list_nat - self._view_h))
         self._scroll = max(0.0, min(self._scroll, self._scroll_max))
-        new_h = int(round(self._list_top + view_h + COMPOSER_H))
-        self._h = new_h
-        self.resize(PANEL_W, new_h)
 
         # 子控件摆位：输入框嵌在自绘外框里，时间框只在"提醒"模式出现
         comp_top = self._h - COMPOSER_H
@@ -907,7 +943,7 @@ class TodoPanel(QWidget):
         frame_w = PANEL_W - 2 * PAD - 40
         self._edit.setGeometry(PAD + 12, input_top + 7, frame_w - 24, 22)
         self._time_edit.setGeometry(124, comp_top + 54, 58, 20)
-        if self.isVisible():
+        if self.isVisible() and resized:
             self._place()
         self.update()
 
@@ -1328,19 +1364,65 @@ class TodoPanel(QWidget):
 
         self._paint_scrollbar(p, vr)
 
-    def _paint_scrollbar(self, p: QPainter, vr: QRectF) -> None:
+    def _scrollbar_geom(self) -> tuple[QRectF, QRectF] | None:
+        """(轨道矩形, 滑块矩形)。无溢出（_scroll_max <= 0）返回 None（不画也不响应）。"""
         if self._scroll_max <= 0:
-            return
-        track = QRectF(PANEL_W - 7, vr.top() + 6, 3, max(24.0, vr.height() - 12))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 20))
-        p.drawRoundedRect(track, 1.5, 1.5)
+            return None
+        vr = QRectF(0, self._list_top, PANEL_W, self._view_h)
+        track = QRectF(PANEL_W - 8, vr.top() + 6, 4, max(24.0, vr.height() - 12))
         ratio = vr.height() / (vr.height() + self._scroll_max)
-        bar_h = max(28.0, track.height() * ratio)
+        bar_h = max(28.0, min(track.height(), track.height() * ratio))
         t = self._scroll / self._scroll_max if self._scroll_max else 0.0
         bar_y = track.top() + (track.height() - bar_h) * max(0.0, min(1.0, t))
-        p.setBrush(QColor(167, 139, 250, 150))
-        p.drawRoundedRect(QRectF(track.x(), bar_y, track.width(), bar_h), 1.5, 1.5)
+        thumb = QRectF(track.x(), bar_y, track.width(), bar_h)
+        return track, thumb
+
+    def _begin_scroll_drag(self, pos: QPointF) -> None:
+        geo = self._scrollbar_geom()
+        if geo is None:
+            return
+        track, thumb = geo
+        self._last_hover = time.monotonic()
+        self._hover_id = ""
+        self._hover_part = ""
+        self._scroll_drag = True
+        if thumb.contains(pos):
+            # 抓住滑块：记住抓点相对滑块顶端的偏移，拖的时候不跳
+            self._scroll_grab = pos.y() - thumb.y()
+        else:
+            # 点轨道空白：滑块中心先跳到点击处，再接着拖
+            self._scroll_grab = thumb.height() / 2.0
+            self._drag_scroll_to(pos.y())
+        self._hit_kind = "scrollbar"
+        self._hit_data = ""
+        self.setCursor(Qt.ClosedHandCursor)
+        self.update()
+
+    def _drag_scroll_to(self, y: float) -> None:
+        geo = self._scrollbar_geom()
+        if geo is None:
+            return
+        track, thumb = geo
+        span = track.height() - thumb.height()
+        if span <= 0.01:
+            return
+        ratio = (y - self._scroll_grab - track.top()) / span
+        ratio = max(0.0, min(1.0, ratio))
+        self._scroll = ratio * self._scroll_max
+        self.update()
+
+    def _paint_scrollbar(self, p: QPainter, vr: QRectF) -> None:
+        """列表右侧 4px 滚动条：轨道白 a22，滑块紫 a190（hover / 拖动时提亮）。"""
+        geo = self._scrollbar_geom()
+        if geo is None:
+            return
+        track, thumb = geo
+        hot = self._hit_kind == "scrollbar" or self._scroll_drag
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 22))
+        p.drawRoundedRect(track, 2, 2)
+        p.setBrush(QColor(196, 181, 253, 235) if hot else QColor(167, 139, 250, 190))
+        p.drawRoundedRect(thumb, 2, 2)
 
     def _paint_empty(self, p: QPainter) -> None:
         cx = PANEL_W / 2.0
