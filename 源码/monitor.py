@@ -3646,7 +3646,7 @@ def _mock_todo(state: str) -> tuple[dict, dict, str, str]:
     base = time.time()
 
     def it(idx: int, text: str, kind: str = "todo", time_s: str = "",
-           done: bool = False) -> dict:
+           done: bool = False, carried_from: str = "") -> dict:
         return {
             "id": f"m{idx}",
             "text": text,
@@ -3656,6 +3656,7 @@ def _mock_todo(state: str) -> tuple[dict, dict, str, str]:
             "created": base + idx,
             "done_at": base + idx if done else 0.0,
             "notified": False,
+            "carried_from": carried_from,
         }
 
     meta = {"yesterday_reminded": today, "carry_dismissed": ""}
@@ -3669,6 +3670,19 @@ def _mock_todo(state: str) -> tuple[dict, dict, str, str]:
         return days, meta, hist, "todo"
     if state == "todo-empty":
         return {}, meta, today, "todo"
+    if state in ("todo-five", "todo-six", "todo-seven"):
+        # 高度边界用：N 条全未完成、没有昨天横幅 → 验证"几条开始滚"
+        texts = [
+            "整理本周会议纪要并发送给团队",
+            "提交订单接口联调代码评审",
+            "补充本周测试用例并回归",
+            "更新数据中台接口文档",
+            "排查线上慢查询并给出优化方案",
+            "把本周截图归档到素材库",
+            "回复客户关于排期的邮件",
+        ]
+        n = {"todo-five": 5, "todo-six": 6, "todo-seven": 7}[state]
+        return {today: [it(i + 1, texts[i]) for i in range(n)]}, meta, today, "todo"
     if state == "todo-remind":
         days = {
             today: [
@@ -3679,10 +3693,10 @@ def _mock_todo(state: str) -> tuple[dict, dict, str, str]:
         }
         return days, meta, today, "event"
     if state == "todo-many":
-        # 14 条（10 未完成，含 2 条 event；4 已完成）→ 验证固定 580 高 + 列表内滚动 + 滚动条
+        # 14 条（10 未完成，含 2 条 event；4 已完成）→ 验证固定 496 高 + 列表内滚动 + 滚动条
         days = {
             today: [
-                it(1, "整理本周会议纪要并发送给团队"),
+                it(1, "整理本周会议纪要并发送给团队", carried_from=yday),
                 it(2, "和设计对齐待办面板固定高度方案", "event", "14:30"),
                 it(3, "提交订单接口联调代码评审"),
                 it(4, "补充本周测试用例并回归"),
@@ -3701,9 +3715,10 @@ def _mock_todo(state: str) -> tuple[dict, dict, str, str]:
         return days, meta, today, "todo"
     # 默认 "todo"：今天 5 条（3 未完成，含 1 个 14:30 提醒 + 1 个全天提醒；2 已完成）
     # 昨天 2 条未完成 → 横幅、进度环 2/5、已完成分区一张图全看到
+    # 第 1 条带 carried_from=昨天 → 行上能看到琥珀「↷ 顺延」徽章
     days = {
         today: [
-            it(1, "写周报：本周进度与下周计划"),
+            it(1, "写周报：本周进度与下周计划", carried_from=yday),
             it(2, "和产品对一下待办面板的提醒文案", "event", "14:30"),
             it(3, "整理桌面截图文件夹", "event", ""),
             it(4, "修复端口面板滚动条", done=True),
@@ -3733,6 +3748,18 @@ def _shoot_todo(path: str, state: str) -> None:
 
     panel = TodoPanel()
     panel.set_data(days, meta, day=day, mode=mode)
+    if name == "todo-edit":
+        # 编辑态：进到"编辑第 2 条（14:30 那条提醒）"，看输入框 / 模式 / 时间框 /
+        # ✓ 按钮 / 行标记是不是都对。走的是生产代码里的公开入口。
+        panel.begin_edit("m2")
+    elif name == "todo-hover":
+        # 静态模拟"光标停在第 1 条未完成行上"：徽章提亮 + 环内淡 ✓ 预览 + 行尾铅笔/×
+        panel._hover_id = "m1"
+        panel._hover_part = "row"
+    elif name == "todo-hover-done":
+        # 已完成行 hover
+        panel._hover_id = "m4"
+        panel._hover_part = "row"
     size = panel.size()
     pm = QPixmap(size)
     pm.fill(Qt.transparent)

@@ -28,11 +28,13 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QIcon,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPalette,
     QPen,
+    QPixmap,
     QRadialGradient,
 )
 from PySide6.QtWidgets import QLineEdit, QMenu, QWidget
@@ -56,26 +58,43 @@ PAD = 16
 HEADER_TOP = 16
 CLOSE_CY = 25
 
-WEEK_NAV_TOP = 78          # 左右箭头 24x24 热区
-WEEK_NAV_CY = 90
-WEEK_LABEL_TOP = 100       # 星期字（一 二 三 ...）
-WEEK_CELL_TOP = 112        # 日期格（药丸 32x44）
-WEEK_CELL_H = 44
-WEEK_BOTTOM = 164          # 周历下方分隔线
+WEEK_NAV_TOP = 68          # 左右箭头 24x24 热区
+WEEK_NAV_CY = 80
+WEEK_LABEL_TOP = 90        # 星期字（一 二 三 ...）
+WEEK_CELL_TOP = 102        # 日期格（药丸 32x36）
+WEEK_CELL_H = 36
+WEEK_BOTTOM = 142          # 周历下方分隔线
 
-BANNER_TOP = 172
-BANNER_H = 34
-ROW_H = 42
-SEC_H = 24
+BANNER_TOP = 150
+BANNER_H = 30
+BANNER_GAP = 6             # 横幅底 → 列表视口顶
+ROW_H = 36                 # 一行条目（每天 5 条左右要能一屏放下，见 PANEL_H 注释）
+SEC_H = 20                 # 「已完成 · N」分区标题
 EMPTY_H = 148
-COMPOSER_H = 104           # 底部输入区总高（含顶部 hairline）
-PANEL_H = 580              # 面板固定高度：条目再多也在列表区内滚动，卡片不长高
+COMPOSER_H = 94            # 底部输入区总高（含顶部 hairline）：输入框 36 + 模式行 + 提示行 + 呼吸
+# 面板固定高度：496 = 头部 + 周历 + 5 条（含 1 条已完成分区）+ 底部输入区。
+# 目标：默认「今天 5 条 + 昨天横幅」一屏完整显示不滚动，6 条刚好放下、7 条起才出滚动条；
+# 条目再多卡片也不长高，只在列表区内滚动。
+PANEL_H = 496
 INPUT_H = 36
 SCROLL_STEP = 48.0
 
+# 行尾 hover 按钮：铅笔（编辑）+ ×（删除），各 26px 热区，靠右对齐
+ROW_BTN_W = 26
+ROW_BTN_RESERVE = 2 * ROW_BTN_W          # 文本/事件药丸要给它俩让出的宽度
+
+# 行首状态徽章（圆形，直径 20）：未完成=紫环 / 已完成=青实心+白勾 / 顺延=琥珀小胶囊
+BADGE_R = 10.0
+# 顺延徽章：「↷ 顺延」小胶囊（高 17，和时间药丸同一行、同一高度）
+CARRIED_PILL_H = 17
+CARRIED_PAD = 7.0          # 左右内边距
+CARRIED_ICON_W = 10.0      # 弧形箭头图标宽
+CARRIED_GAP = 3.0          # 图标 → 文字
+PILL_GAP = 6.0             # 顺延胶囊 ↔ 时间药丸
+
 # 环：和主面板的完成环同一种语言，只是小一号
 RING_CX = PANEL_W - PAD - 20
-RING_CY = 55.0
+RING_CY = 50.0
 RING_R = 17.5
 RING_THICK = 3.6
 
@@ -97,6 +116,8 @@ DONE_INK = QColor(255, 255, 255, 138)
 
 WEEK_CHARS = ("一", "二", "三", "四", "五", "六", "日")
 
+_MENU_ICONS: dict[str, QIcon] = {}      # 右键菜单图标缓存（画一次就够了）
+
 MENU_QSS = """
 QMenu {
     background-color: #1b1f27;
@@ -106,7 +127,7 @@ QMenu {
     padding: 6px;
     font-size: 12px;
 }
-QMenu::item { padding: 6px 26px 6px 12px; border-radius: 6px; }
+QMenu::item { padding: 6px 26px 6px 10px; border-radius: 6px; }
 QMenu::item:selected { background: rgba(167,139,250,0.26); }
 QMenu::item:disabled { color: rgba(255,255,255,0.35); }
 QMenu::separator { height: 1px; background: rgba(255,255,255,0.08); margin: 5px 8px; }
@@ -163,6 +184,8 @@ class TodoPanel(QWidget):
         self._closing = False
         self._keep_alive = None
         self._changed = None
+        # 编辑态："" = 正在新增；否则是被编辑条目的 id（按 id 跟踪，重排后不会错位）
+        self._edit_id: str = ""
 
         # 悬停 / 命中
         self._hit_kind = ""
@@ -261,6 +284,7 @@ class TodoPanel(QWidget):
         self._check_anim.clear()
         self._check_target.clear()
         self._rebuild_token += 1
+        self._exit_edit()
         self._edit.clear()
         self._time_edit.clear()
         self._hit_kind = ""
@@ -285,12 +309,14 @@ class TodoPanel(QWidget):
         self._closing = True
         self._note_text = ""            # 关面板不留旧反馈，下次打开从默认提示开始
         self._note_until = 0.0
+        self._exit_edit()               # 关面板不留半截编辑态
         self._rebuild_token += 1        # 关面板：待触发的勾选后重排作废
         self._anim.start()
 
     def shutdown(self) -> None:
         """退出程序时调用：停掉定时器并关窗（隐藏状态下 QLineEdit 不会抢焦点）。"""
         self._rebuild_token += 1
+        self._exit_edit()
         self._anim.stop()
         self._logic.stop()
         try:
@@ -321,6 +347,7 @@ class TodoPanel(QWidget):
         self._scroll = 0.0
         self._note_text = ""
         self._note_until = 0.0
+        self._exit_edit()              # 切日期：正在编辑的那条不在当前日期了
         self._rebuild_token += 1
         self._check_anim.clear()
         self._check_target.clear()
@@ -350,6 +377,7 @@ class TodoPanel(QWidget):
         self._scroll = 0.0
         self._note_text = ""
         self._note_until = 0.0
+        self._exit_edit()
         self._rebuild_token += 1
         self._check_anim.clear()
         self._check_target.clear()
@@ -360,10 +388,19 @@ class TodoPanel(QWidget):
         self._rebuild()
 
     def _sync_mode_widgets(self) -> None:
-        """按模式 / 选中日期切 placeholder。
+        """按模式 / 选中日期 / 是否在编辑切 placeholder。
 
         看历史日期时写的是"补记"：不说明的话用户会以为写进了今天。
+        编辑态换一套占位：空输入框不能和"新增"混淆。
         """
+        if self._edit_id:
+            if self._mode == "event":
+                self._edit.setPlaceholderText("编辑提醒内容，回车保存…")
+                self._time_edit.show()
+                return
+            self._time_edit.hide()
+            self._edit.setPlaceholderText("编辑待办内容，回车保存…")
+            return
         if self._mode == "event":
             self._edit.setPlaceholderText("事件提醒内容，如：交房租…")
             self._time_edit.show()
@@ -458,6 +495,9 @@ class TodoPanel(QWidget):
     def _input_busy(self) -> bool:
         """输入框有焦点 / 有字时绝不能自动收起，否则用户打字打到一半面板没了。"""
         try:
+            if self._edit_id:
+                # 编辑态：正在改一条已有的，面板必须一直在
+                return True
             if self._edit.hasFocus() or self._time_edit.hasFocus():
                 return True
             if self._edit.text().strip():
@@ -487,12 +527,12 @@ class TodoPanel(QWidget):
     # ---- 几何（paint 与命中共用同一套坐标） --------------------------
 
     def _rect_close(self) -> QRectF:
-        return QRectF(PANEL_W - PAD - 23, 12, 26, 26)
+        return QRectF(PANEL_W - PAD - 23, 10, 26, 24)
 
     def _rect_today(self) -> QRectF:
         w = self._text_w("回到今天", 9.5, QFont.Medium) + 18
         ring_left = RING_CX - RING_R - 2.0
-        return QRectF(ring_left - 10 - w, 44, w, 18)
+        return QRectF(ring_left - 10 - w, 40, w, 18)
 
     def _rect_prev(self) -> QRectF:
         return QRectF(PAD, WEEK_NAV_TOP, 24, 24)
@@ -509,23 +549,47 @@ class TodoPanel(QWidget):
         return QRectF(x + (COL_W - 32) / 2, WEEK_CELL_TOP, 32, WEEK_CELL_H)
 
     def _rect_carry(self) -> QRectF:
-        return QRectF(PANEL_W - PAD - 30 - 72, BANNER_TOP + 6, 72, 22)
+        # 22 高的药丸在 30 高的横幅里上下各留 4：跟着 BANNER_H 走，不写死偏移
+        off = (BANNER_H - 22) / 2.0
+        return QRectF(PANEL_W - PAD - 30 - 72, BANNER_TOP + off, 72, 22)
 
     def _rect_carry_x(self) -> QRectF:
-        return QRectF(PANEL_W - PAD - 26, BANNER_TOP + 6, 22, 22)
+        off = (BANNER_H - 22) / 2.0
+        return QRectF(PANEL_W - PAD - 26, BANNER_TOP + off, 22, 22)
 
     def _composer_top(self) -> float:
         return float(self._h - COMPOSER_H)
 
+    def _input_top(self) -> float:
+        """自绘输入框外框的顶边（外框高 INPUT_H 不变）。"""
+        return self._composer_top() + 8
+
+    def _mode_top(self) -> float:
+        """模式行（待办 / 提醒 药丸 + 时间框）的顶边。"""
+        return self._composer_top() + 48
+
+    def _hint_top(self) -> float:
+        """最底一行提示文字与「复制本周」药丸所在行的顶边。"""
+        return self._composer_top() + 73
+
     def _rect_mode(self, i: int) -> QRectF:
-        return QRectF(PAD + i * 52, self._composer_top() + 54, 48, 20)
+        return QRectF(PAD + i * 52, self._mode_top(), 48, 20)
 
     def _rect_add(self) -> QRectF:
-        return QRectF(PANEL_W - PAD - 32, self._composer_top() + 12, 32, 32)
+        # 圆心对齐输入框中线：input_top(8) + INPUT_H/2(18) - 16 = 10
+        return QRectF(PANEL_W - PAD - 32, self._composer_top() + 10, 32, 32)
 
     def _rect_copy_week(self) -> QRectF:
-        """底行右侧「复制本周 / 复制该周」小玻璃药丸。"""
-        return QRectF(PANEL_W - PAD - 66, self._composer_top() + 76, 66, 18)
+        """底行右侧「复制本周 / 复制该周」小玻璃药丸（18 高，和提示文字同一条中线）。"""
+        return QRectF(PANEL_W - PAD - 66, self._hint_top() - 3, 66, 18)
+
+    def _rect_row_edit(self, ry: float) -> QRectF:
+        """行尾铅笔（编辑）热区：紧挨在删除 × 左边。"""
+        return QRectF(PANEL_W - PAD - ROW_BTN_RESERVE, ry, ROW_BTN_W, ROW_H)
+
+    def _rect_row_del(self, ry: float) -> QRectF:
+        """行尾删除 × 热区：最右一个 26px。"""
+        return QRectF(PANEL_W - PAD - ROW_BTN_W, ry, ROW_BTN_W, ROW_H)
 
     def _hit(self, pos: QPointF) -> tuple[str, str]:
         """返回 (命中类型, 附加数据)。"" 表示空白区。"""
@@ -565,10 +629,15 @@ class TodoPanel(QWidget):
                 if not (ry <= ly < ry + ROW_H):
                     continue
                 iid = row["item"]["id"]
-                if QRectF(PAD + 2, ry, 30, ROW_H).contains(QPointF(pos.x(), ly)):
+                at = QPointF(pos.x(), ly)
+                if QRectF(PAD + 2, ry, 30, ROW_H).contains(at):
                     return ("check", iid)
-                if QRectF(PANEL_W - PAD - 26, ry, 26, ROW_H).contains(QPointF(pos.x(), ly)):
-                    return ("del", iid)
+                # 正在编辑的那一行右侧显示「编辑中」胶囊，两个按钮让位给它
+                if iid != self._edit_id:
+                    if self._rect_row_edit(ry).contains(at):
+                        return ("edit", iid)
+                    if self._rect_row_del(ry).contains(at):
+                        return ("del", iid)
                 return ("row", iid)
         if self._rect_add().contains(pos):
             return ("add", "")
@@ -589,7 +658,7 @@ class TodoPanel(QWidget):
             self._scroll_drag = False
         pos = event.position()
         kind, data = self._hit(pos)
-        if kind in ("row", "check", "del"):
+        if kind in ("row", "check", "del", "edit"):
             self._hover_id = data
             self._hover_part = kind
         else:
@@ -598,12 +667,13 @@ class TodoPanel(QWidget):
         if kind != self._hit_kind or data != self._hit_data:
             self._hit_kind = kind
             self._hit_data = data
-            if kind in ("close", "today", "prev", "next", "cell", "carry",
-                        "carry_x", "check", "del", "add", "mode", "copy_week",
-                        "scrollbar"):
-                self.setCursor(Qt.PointingHandCursor)
-            else:
-                self.setCursor(Qt.ArrowCursor)
+            pointing = kind in ("close", "today", "prev", "next", "cell", "carry",
+                                "carry_x", "check", "del", "edit", "add", "mode",
+                                "copy_week", "scrollbar")
+            # 行本身现在也是"可点"的（点文字打勾），所以给手型；正在编辑的那行除外
+            if kind == "row" and data != self._edit_id:
+                pointing = True
+            self.setCursor(Qt.PointingHandCursor if pointing else Qt.ArrowCursor)
             self.update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
@@ -636,7 +706,7 @@ class TodoPanel(QWidget):
         pos = event.position()
         kind, data = self._hit(pos)
         if event.button() == Qt.RightButton:
-            if kind in ("row", "check", "del"):
+            if kind in ("row", "check", "del", "edit"):
                 self._open_menu(data, event.globalPosition().toPoint())
             return
         if event.button() != Qt.LeftButton:
@@ -659,8 +729,16 @@ class TodoPanel(QWidget):
             self._notify_changed()
         elif kind == "check":
             self._toggle_item(data)
+        elif kind == "row":
+            # 点行内任何地方（文字 / 事件时间药丸 / 顺延徽章 / 空白）都能打勾 ——
+            # 用户："完成的时候不要只点前边的框才可以，点那个文字也行"。
+            # 正在编辑的那一行例外：那儿正在改字，点一下不该把它勾掉。
+            if data != self._edit_id:
+                self._toggle_item(data)
         elif kind == "del":
             self._delete_item(data)
+        elif kind == "edit":
+            self.begin_edit(data)
         elif kind == "mode":
             self.set_mode(data)
         elif kind == "add":
@@ -672,7 +750,7 @@ class TodoPanel(QWidget):
         elif kind == "":
             # 点在输入框外框的留白上也算点了输入框（外框是我们自绘的，不是 QLineEdit）
             fr = QRectF(
-                PAD, self._composer_top() + 10,
+                PAD, self._input_top(),
                 PANEL_W - 2 * PAD - 40, INPUT_H,
             )
             if fr.contains(pos):
@@ -690,9 +768,25 @@ class TodoPanel(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        """双击不再进编辑（编辑只留 悬停铅笔 + 右键「编辑」）。
+
+        为什么取消：单击行文字现在是"打勾"，必须按下就生效、不能为等双击延迟；
+        双击如果也当编辑入口就会互相误触。这里把第二次按下直接吞掉，
+        免得"双击 = 勾两次"闪两下（净效果虽然一样，但看着像抽搐）。
+        """
+        if event.button() == Qt.LeftButton:
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key_Escape:
-            self.dismiss()
+            # 编辑态：Esc 只退出编辑，不关面板（编辑到一半手滑不该丢面板）
+            if self._edit_id:
+                self._cancel_edit()
+            else:
+                self.dismiss()
             return
         super().keyPressEvent(event)
 
@@ -700,7 +794,10 @@ class TodoPanel(QWidget):
         if obj is self._edit or obj is self._time_edit:
             et = event.type()
             if et == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-                self.dismiss()
+                if self._edit_id:
+                    self._cancel_edit()
+                else:
+                    self.dismiss()
                 return True
             if et in (QEvent.FocusIn, QEvent.FocusOut):
                 self._last_hover = time.monotonic()
@@ -717,6 +814,137 @@ class TodoPanel(QWidget):
             except Exception:
                 pass
 
+    # ---- 编辑态 ------------------------------------------------------
+    #
+    # 编辑不新开弹窗：复用底部输入区（同一个 QLineEdit / 时间框 / 模式药丸），
+    # `_edit_id` 非空即"正在改某一条"，空则回到"新增"语义。状态一律按 id 跟踪，
+    # 所以打勾沉到已完成区、重排、滚动之后都不会认错行。
+
+    def begin_edit(self, iid: str) -> bool:
+        """进入编辑态（公开入口：右键「编辑」/ 悬停铅笔 / --shot 都走它）。
+
+        已有一条在编辑时再调一次 = 切换目标：丢弃手上没保存的文本、清掉错误态。
+        找不到该条目返回 False，且不改动当前编辑态。
+        """
+        item = next((it for it in todo.items(self._day) if it["id"] == iid), None)
+        if item is None:
+            return False
+        kind = "event" if item.get("kind") == "event" else "todo"
+        self._edit_id = iid
+        self._mode = kind
+        self._err_text = ""
+        self._err_until = 0.0
+        self._flash_until = 0.0
+        self._note_text = ""
+        self._note_until = 0.0
+        self._edit.setText(str(item.get("text") or ""))
+        if kind == "event":
+            self._time_edit.setText(str(item.get("time") or ""))
+        else:
+            self._time_edit.clear()
+        self._sync_mode_widgets()          # 占位、时间框显隐都跟着编辑态/模式走
+        self._rebuild()
+        self._ensure_visible(iid)
+        self._last_hover = time.monotonic()
+        self._edit.setFocus(Qt.OtherFocusReason)
+        # 全选：编辑已有内容最常见的是"整条替换"，直接打字就覆盖；
+        # 想改几个字也可以按一下方向键取消选中。
+        self._edit.selectAll()
+        self.update()
+        return True
+
+    def _save_edit(self) -> bool:
+        """把编辑态提交给 `todo.edit()`。成功才退出编辑态，失败留着原样可改。"""
+        iid = self._edit_id
+        if not iid:
+            return False
+        text = self._edit.text().strip()
+        if not text:
+            self._set_error("待办内容不能为空")
+            return False
+        mode = self._mode
+        tval = ""
+        if mode == "event":
+            raw = self._time_edit.text().strip()
+            if raw:
+                if not todo.valid_time(raw):
+                    self._set_error("时间格式应为 HH:MM（00:00–23:59）")
+                    return False
+                tval = raw
+        try:
+            upd = todo.edit(self._day, iid, text=text, kind=mode, time=tval)
+        except ValueError as exc:
+            self._set_error(str(exc))
+            return False
+        if upd is None:
+            # 条目已经不在了（被删 / 被顺延走）：静默退出编辑态，别把输入区卡住
+            self._exit_edit()
+            self._rebuild()
+            self._notify_changed()
+            return False
+        self._err_text = ""
+        self._err_until = 0.0
+        self._flash_until = 0.0
+        self._edit_id = ""
+        self._edit.clear()
+        self._time_edit.clear()
+        self._sync_mode_widgets()
+        self._last_hover = time.monotonic()
+        self._rebuild()
+        # 行高固定，改文字不会改布局；但条目可能被改成已完成/分段变化，重新夹一下滚动
+        self._ensure_visible(iid)
+        self._notify_changed()
+        self._edit.setFocus(Qt.OtherFocusReason)
+        self.update()
+        return True
+
+    def _cancel_edit(self) -> None:
+        """Esc：只退出编辑态，不动数据、不关面板。"""
+        self._exit_edit()
+        self._last_hover = time.monotonic()
+
+    def _exit_edit(self) -> None:
+        """退出编辑态（幂等）：清空输入区与错误态，回到"新增"语义。
+
+        关面板 / 切日期 / 切数据 / 删掉或顺延正在编辑的那条都走这里。
+        """
+        was = bool(self._edit_id)
+        self._edit_id = ""
+        self._err_text = ""
+        self._err_until = 0.0
+        self._flash_until = 0.0
+        if was:
+            try:
+                self._edit.clear()
+                self._time_edit.clear()
+            except Exception:
+                pass
+        self._sync_mode_widgets()
+        if was:
+            self.update()
+
+    def _set_error(self, msg: str) -> None:
+        """底部提示行闪一条错误（2 秒），同时让输入框边框闪红。"""
+        now = time.monotonic()
+        self._err_text = msg
+        self._err_until = now + 2.0
+        self._flash_until = now + 0.45
+        self.update()
+
+    def _ensure_visible(self, iid: str) -> None:
+        """把某一行滚进视口（已经在里面就一个像素都不动）。"""
+        for row in self._rows:
+            if row.get("kind") != "row" or row["item"].get("id") != iid:
+                continue
+            top = float(row["y"])
+            bottom = top + ROW_H
+            if top < self._scroll:
+                self._scroll = top - 4.0
+            elif bottom > self._scroll + self._view_h:
+                self._scroll = bottom - self._view_h + 4.0
+            self._scroll = max(0.0, min(self._scroll, self._scroll_max))
+            return
+
     def _select_day(self, day: str) -> None:
         if not day or day == self._day:
             return
@@ -724,6 +952,7 @@ class TodoPanel(QWidget):
         self._scroll = 0.0
         self._note_text = ""           # 切到别的日期，旧的"已复制某周"反馈跟着作废
         self._note_until = 0.0
+        self._exit_edit()              # 切日期：正在编辑的那条留在原来那天
         self._rebuild_token += 1
         self._check_anim.clear()
         self._check_target.clear()
@@ -764,6 +993,10 @@ class TodoPanel(QWidget):
         if token != self._rebuild_token or self._closing:
             return
         self._rebuild()
+        # 正在编辑的那条可能沉到了已完成区（甚至滚出视口）：按 id 跟过去
+        if self._edit_id:
+            self._ensure_visible(self._edit_id)
+            self.update()
 
     def _delete_item(self, iid: str) -> None:
         if not todo.delete(self._day, iid):
@@ -771,6 +1004,8 @@ class TodoPanel(QWidget):
         self._check_anim.pop(iid, None)
         self._check_target.pop(iid, None)
         self._last_hover = time.monotonic()
+        if iid == self._edit_id:
+            self._exit_edit()          # 删掉的正是正在编辑的那条：退出编辑态
         self._rebuild()
         self._notify_changed()
 
@@ -821,6 +1056,10 @@ class TodoPanel(QWidget):
         self.update()
 
     def _submit(self) -> None:
+        """回车 / 点 +（编辑态下是 ✓）：编辑态走保存，否则走新增。"""
+        if self._edit_id:
+            self._save_edit()
+            return
         text = self._edit.text().strip()
         if not text:
             # 空内容不让存，但给个边框闪一下的反馈，比"点了没反应"清楚
@@ -858,31 +1097,80 @@ class TodoPanel(QWidget):
         self._edit.setFocus()
         self.update()
 
-    def _open_menu(self, iid: str, gpos) -> None:
-        item = next((it for it in todo.items(self._day) if it["id"] == iid), None)
-        if item is None:
-            return
+    @staticmethod
+    def _menu_icon(kind: str) -> QIcon:
+        """右键菜单小图标（16px，按 2x 画 32px 再当 16 用，高分屏不糊）。
+
+        紫铅笔 / 青勾（已完成再配空心紫环）/ 琥珀弧形箭头 / 玫瑰叉 ——
+        和行上的徽章、徽条同一套色和形状，菜单里一看就知道哪条是哪条。
+        """
+        cached = _MENU_ICONS.get(kind)
+        if cached is not None:
+            return cached
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.transparent)
+        pm.setDevicePixelRatio(2.0)
+        g = QPainter(pm)
+        g.setRenderHint(QPainter.Antialiasing, True)
+        cx, cy = 8.0, 8.0
+        if kind == "edit":
+            TodoPanel._pencil(g, cx, cy, QColor("#C4B5FD"))
+        elif kind == "done":
+            TodoPanel._badge_done(g, cx, cy, 7.0, 1.0, glow=False)
+        elif kind == "undone":
+            TodoPanel._badge_open(g, cx, cy, 7.0, False)
+        elif kind == "move":
+            TodoPanel._carry_icon(g, cx, cy, 15.0, QColor("#FBBF24"))
+        elif kind == "delete":
+            g.setBrush(Qt.NoBrush)
+            g.setPen(QPen(QColor("#FB7185"), 1.9, Qt.SolidLine, Qt.RoundCap))
+            g.drawLine(QPointF(cx - 4.2, cy - 4.2), QPointF(cx + 4.2, cy + 4.2))
+            g.drawLine(QPointF(cx + 4.2, cy - 4.2), QPointF(cx - 4.2, cy + 4.2))
+        g.end()
+        ic = QIcon(pm)
+        _MENU_ICONS[kind] = ic
+        return ic
+
+    def _build_menu(self, item: dict) -> tuple[QMenu, dict]:
+        """搭好右键菜单（不 exec）。抽出来是为了能离屏 grab 截图验图标排版。"""
         menu = QMenu(self)
         menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint)
         menu.setAttribute(Qt.WA_TranslucentBackground, True)
         menu.setStyleSheet(MENU_QSS)
-        self._menu_open = True
         done = bool(item.get("done"))
-        act_toggle = menu.addAction("取消完成" if done else "标记完成")
-        act_move = menu.addAction("顺延到明天")
+        acts = {
+            "edit": menu.addAction(self._menu_icon("edit"), "编辑"),
+            "toggle": menu.addAction(
+                self._menu_icon("undone" if done else "done"),
+                "取消完成" if done else "标记完成",
+            ),
+            "move": menu.addAction(self._menu_icon("move"), "顺延到明天"),
+        }
         menu.addSeparator()
-        act_del = menu.addAction("删除")
+        acts["delete"] = menu.addAction(self._menu_icon("delete"), "删除")
+        return menu, acts
+
+    def _open_menu(self, iid: str, gpos) -> None:
+        item = next((it for it in todo.items(self._day) if it["id"] == iid), None)
+        if item is None:
+            return
+        menu, acts = self._build_menu(item)
+        self._menu_open = True
         chosen = menu.exec(gpos)
         menu.deleteLater()
         self._menu_open = False
         self._last_hover = time.monotonic()
-        if chosen is act_toggle:
+        if chosen is acts["edit"]:
+            self.begin_edit(iid)
+        elif chosen is acts["toggle"]:
             self._toggle_item(iid)
-        elif chosen is act_move:
+        elif chosen is acts["move"]:
             if todo.move(self._day, iid, todo.shift_day(self._day, 1)):
+                if iid == self._edit_id:
+                    self._exit_edit()      # 顺延走了：编辑态跟着作废，别改到空气上
                 self._rebuild()
                 self._notify_changed()
-        elif chosen is act_del:
+        elif chosen is acts["delete"]:
             self._delete_item(iid)
 
     # ================================================================ 布局计算
@@ -915,7 +1203,7 @@ class TodoPanel(QWidget):
         self._relayout()
 
     def _max_h(self) -> int:
-        """面板固定高度（设计 PANEL_H=580）：矮屏按可用高度收缩，绝不顶出屏幕。"""
+        """面板固定高度（设计 PANEL_H=496）：矮屏按可用高度收缩，绝不顶出屏幕。"""
         try:
             scr = QGuiApplication.primaryScreen().availableGeometry()
             return max(360, min(PANEL_H, int(scr.height()) - 48))
@@ -924,10 +1212,11 @@ class TodoPanel(QWidget):
 
     def _relayout(self) -> None:
         self._list_top = float(
-            BANNER_TOP + BANNER_H + 10 if self._banner_count > 0 else WEEK_BOTTOM + 8
+            BANNER_TOP + BANNER_H + BANNER_GAP if self._banner_count > 0
+            else WEEK_BOTTOM + 8
         )
         # 固定高度：不再随条目数 / 空状态 / 横幅有无变高变矮。
-        # 横幅出现时只是把列表视口压矮 44px，卡片总高不变。
+        # 横幅出现时只是把列表视口压矮 36px（186 - 150），卡片总高不变。
         new_h = self._max_h()
         resized = new_h != self._h
         if resized:
@@ -939,10 +1228,10 @@ class TodoPanel(QWidget):
 
         # 子控件摆位：输入框嵌在自绘外框里，时间框只在"提醒"模式出现
         comp_top = self._h - COMPOSER_H
-        input_top = comp_top + 10
+        input_top = comp_top + 8
         frame_w = PANEL_W - 2 * PAD - 40
         self._edit.setGeometry(PAD + 12, input_top + 7, frame_w - 24, 22)
-        self._time_edit.setGeometry(124, comp_top + 54, 58, 20)
+        self._time_edit.setGeometry(124, comp_top + 48, 58, 20)
         if self.isVisible() and resized:
             self._place()
         self.update()
@@ -1139,14 +1428,14 @@ class TodoPanel(QWidget):
         p.setFont(f_big)
         p.setPen(QColor(244, 247, 251))
         p.drawText(
-            QRectF(PAD, 35, day_w + 6, 36),
+            QRectF(PAD, 31, day_w + 6, 36),
             int(Qt.AlignLeft) | int(Qt.AlignVCenter),
             num_text,
         )
         tx = PAD + day_w + 8
         wd = WEEK_CHARS[todo.weekday(day)] if len(parts) == 3 else ""
         label = f"{m_num}月 · 周{wd}"
-        self._txt(p, tx, 44, label, 11, TEXT_MID, QFont.Medium, 0.2,
+        self._txt(p, tx, 40, label, 11, TEXT_MID, QFont.Medium, 0.2,
                   width=140, height=16)
 
         # 相对标签（今天 = 琥珀药丸，其它 = 灰）
@@ -1154,7 +1443,7 @@ class TodoPanel(QWidget):
         w_rel = self._text_w(rel, 8, QFont.DemiBold) + 14
         label_w = self._text_w(label, 11, QFont.Medium, spacing=0.2)
         rx = tx + label_w + 8
-        ry = 44.0
+        ry = 40.0
         if rel == "今天":
             p.setPen(QPen(QColor(251, 191, 36, 64), 1))
             p.setBrush(QColor(251, 191, 36, 36))
@@ -1283,7 +1572,7 @@ class TodoPanel(QWidget):
             if is_today and not selected:
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(251, 191, 36, 220))
-                p.drawRoundedRect(QRectF(cx - 2, pill.y() + 27, 4, 1.5), 0.75, 0.75)
+                p.drawRoundedRect(QRectF(cx - 2, pill.y() + 26, 4, 1.5), 0.75, 0.75)
 
             # 小圆点：有未完成 = 琥珀，全部完成 = 青，空 = 不画
             done, total = todo.progress(d)
@@ -1291,7 +1580,7 @@ class TodoPanel(QWidget):
                 dot_c = QColor("#FBBF24") if done < total else QColor("#5EEAD4")
                 p.setPen(Qt.NoPen)
                 p.setBrush(dot_c)
-                p.drawEllipse(QPointF(cx, pill.y() + 33), 1.7, 1.7)
+                p.drawEllipse(QPointF(cx, pill.y() + 31), 1.7, 1.7)
 
     # ---------------------------------------------------------------- 昨天横幅
 
@@ -1315,10 +1604,16 @@ class TodoPanel(QWidget):
         p.setPen(QPen(QColor(251, 191, 36, 200 if hot else 90), 1))
         p.setBrush(QColor(251, 191, 36, 84 if hot else 46))
         p.drawRoundedRect(br, 11, 11)
-        self._txt(p, br.x(), br.y(), "顺延到今天", 9,
-                  QColor(255, 247, 230) if hot else QColor(255, 255, 255, 232),
-                  QFont.Medium, 0.1, width=br.width(),
-                  align=Qt.AlignHCenter, height=br.height())
+        # 「顺延到今天」：文字左侧一枚同款弧形箭头，颜色跟着按钮文字走
+        ink = QColor(255, 247, 230) if hot else QColor(255, 255, 255, 232)
+        tw = self._text_w("顺延到今天", 9, QFont.Medium, spacing=0.1)
+        icon_w = 9.5
+        gap = 3.0
+        total = icon_w + gap + tw
+        ix = br.center().x() - total / 2.0
+        self._carry_icon(p, ix + icon_w / 2.0, br.center().y(), 9.0, ink)
+        self._txt(p, ix + icon_w + gap, br.y(), "顺延到今天", 9, ink,
+                  QFont.Medium, 0.1, width=tw + 3, height=br.height())
 
         xr = self._rect_carry_x()
         hotx = self._hit_kind == "carry_x"
@@ -1456,16 +1751,126 @@ class TodoPanel(QWidget):
         text = f"已完成 · {row.get('count', 0)}"
         line_y = y + SEC_H / 2.0
         w = self._text_w(text, 9, QFont.DemiBold, spacing=0.5)
-        cx = PANEL_W / 2.0
+        # 文字前面挂一枚同款小青勾徽章（12px，距文字 6px），整体居中 ——
+        # 用户说"你只是相当于分组区分了一下"，所以这个分隔线也得带状态语言。
+        br = 6.0
+        gap = 6.0
+        total = br * 2 + gap + w
+        left = PANEL_W / 2.0 - total / 2.0
         p.setPen(QPen(QColor(255, 255, 255, 26), 1))
-        p.drawLine(QPointF(PAD, line_y), QPointF(cx - w / 2.0 - 8, line_y))
-        p.drawLine(QPointF(cx + w / 2.0 + 8, line_y), QPointF(PANEL_W - PAD, line_y))
-        self._txt(p, 0, y, text, 9, SMALL, QFont.DemiBold, 0.5,
-                  width=PANEL_W, align=Qt.AlignHCenter, height=SEC_H)
+        p.drawLine(QPointF(PAD, line_y), QPointF(left - 8, line_y))
+        p.drawLine(QPointF(left + total + 8, line_y), QPointF(PANEL_W - PAD, line_y))
+        self._badge_done(p, left + br, line_y, br, 1.0, glow=False)
+        self._txt(p, left + br * 2 + gap, y, text, 9, SMALL, QFont.DemiBold, 0.5,
+                  width=w + 2, height=SEC_H)
 
     def _event_pill_w(self, item: dict) -> float:
         label = (item.get("time") or "").strip() or "全天"
         return 8.0 + self._text_w(label, 9, QFont.DemiBold, num=True) + 8.0
+
+    def _carried_pill_w(self, item: dict) -> float:
+        """「↷ 顺延」小胶囊的宽度（图标 + 文字 + 内边距）。"""
+        tw = self._text_w("顺延", 9, QFont.DemiBold, spacing=0.1)
+        return CARRIED_PAD + CARRIED_ICON_W + CARRIED_GAP + tw + CARRIED_PAD
+
+    # ---- 状态徽章：未完成（紫环）/ 已完成（青实心 + 白勾）----
+    #
+    # 原来行首是个 18x18 圆角方框 + 勾，和主面板的"环"不是一套语言，
+    # 用户也说"未完成 / 已完成这些状态不太好看"。现在统一成圆形徽章：
+    # 未完成 = 薰衣草紫渐变圆环（空心，hover 时环提亮 + 浮出淡 ✓ 预览），
+    # 已完成 = 青→天蓝实心圆 + 白勾 + 淡外晕（沿用 170ms 勾线动画）。
+    # 尺寸固定 20，不碰行高（ROW_H 36 里上下各留 8）。
+
+    @staticmethod
+    def _badge_open(p: QPainter, cx: float, cy: float, r: float,
+                    hot: bool) -> None:
+        """未完成徽章：空心圆环。`hot` = 光标在这行上（徽章或文字都算）。"""
+        # 内底：一层很淡的白，让环"浮"在玻璃背景上
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 26 if hot else 15))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        if hot:
+            # hover：环内一点紫光 —— 暗示"点一下就能完成"
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(167, 139, 250, 40))
+            p.drawEllipse(QPointF(cx, cy), r - 1.4, r - 1.4)
+
+        # 环：薰衣草紫对角渐变（#C4B5FD → #A78BFA），hover 再亮一档
+        grad = QLinearGradient(cx - r, cy - r, cx + r, cy + r)
+        if hot:
+            grad.setColorAt(0.0, QColor(237, 233, 254))
+            grad.setColorAt(0.5, QColor("#C4B5FD"))
+            grad.setColorAt(1.0, QColor(196, 181, 253))
+        else:
+            grad.setColorAt(0.0, QColor(196, 181, 253, 235))
+            grad.setColorAt(0.5, QColor(190, 172, 253, 220))
+            grad.setColorAt(1.0, QColor(167, 139, 250, 210))
+        p.setPen(QPen(QBrush(grad), 1.8 if hot else 1.6))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), r - 0.9, r - 0.9)
+
+        if hot:
+            # 环内淡 ✓ 预览（点一下就能完成）
+            p.setPen(QPen(QColor(237, 233, 254, 185), 1.6, Qt.SolidLine,
+                          Qt.RoundCap, Qt.RoundJoin))
+            p.drawLine(QPointF(cx - 3.1, cy + 0.2), QPointF(cx - 0.9, cy + 2.4))
+            p.drawLine(QPointF(cx - 0.9, cy + 2.4), QPointF(cx + 3.3, cy - 2.5))
+
+    @staticmethod
+    def _badge_done(p: QPainter, cx: float, cy: float, r: float,
+                    prog: float = 1.0, glow: bool = True) -> None:
+        """已完成徽章：青→天蓝实心圆 + 白勾（按 prog 逐段画出来）。"""
+        k = r / BADGE_R
+        if glow:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(94, 234, 212, 34))
+            p.drawEllipse(QPointF(cx, cy), r + 2.0, r + 2.0)
+        cgrad = QLinearGradient(cx - r, cy - r, cx + r, cy + r)
+        cgrad.setColorAt(0.0, QColor("#5EEAD4"))
+        cgrad.setColorAt(1.0, QColor("#38BDF8"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(cgrad))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        # 勾：从 A 走到 B 再走到 C，按 prog 逐段画
+        ax, ay = cx - 3.8 * k, cy + 0.1 * k
+        bx, by = cx - 1.1 * k, cy + 2.8 * k
+        cx2, cy2 = cx + 4.0 * k, cy - 3.0 * k
+        p.setPen(QPen(QColor(255, 255, 255, 246), max(1.4, 1.95 * k),
+                      Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if prog < 0.42:
+            t = max(0.0, prog) / 0.42
+            p.drawLine(QPointF(ax, ay),
+                       QPointF(ax + (bx - ax) * t, ay + (by - ay) * t))
+        else:
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            t = (prog - 0.42) / 0.58
+            p.drawLine(QPointF(bx, by),
+                       QPointF(bx + (cx2 - bx) * t, by + (cy2 - by) * t))
+
+    @staticmethod
+    def _carry_icon(p: QPainter, cx: float, cy: float, size: float,
+                    color: QColor) -> None:
+        """「顺延」用的弧形箭头（size≈9.5）：上半弧 + 右端朝下的箭头。
+
+        画得小（9px 左右），所以只保留"绕了一下、往下掉"这个最关键的形状。
+        """
+        r = size * 0.40
+        acx = cx - size * 0.10
+        acy = cy - size * 0.06
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawArc(QRectF(acx - r, acy - r, 2 * r, 2 * r), 180 * 16, -180 * 16)
+        # 箭头：贴在弧的右端、尖端朝下
+        hw = r * 0.56
+        hh = r * 0.92
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        path = QPainterPath()
+        path.moveTo(QPointF(acx + r, acy + hh))
+        path.lineTo(QPointF(acx + r - hw, acy))
+        path.lineTo(QPointF(acx + r + hw, acy))
+        path.closeSubpath()
+        p.drawPath(path)
 
     def _paint_row(self, p: QPainter, row: dict) -> None:
         item = row["item"]
@@ -1474,73 +1879,67 @@ class TodoPanel(QWidget):
         done = bool(item.get("done"))
         hovered = self._hover_id == iid
         part = self._hover_part if hovered else ""
+        editing = iid == self._edit_id
 
-        # 行悬停底
-        if hovered:
+        # 行悬停底（编辑中的行另有一套更"实"的底，悬停底会被它盖住）
+        if hovered and not editing:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 18))
             p.drawRoundedRect(QRectF(PAD - 4, y + 2, PANEL_W - 2 * PAD + 8, ROW_H - 4), 10, 10)
+        if editing:
+            # 「编辑中」标记：浅紫底 + 1px 紫描边（不花哨但一眼看得出来）
+            p.setPen(QPen(QColor(167, 139, 250, 120), 1))
+            p.setBrush(QColor(167, 139, 250, 34))
+            p.drawRoundedRect(QRectF(PAD - 4, y + 2, PANEL_W - 2 * PAD + 8, ROW_H - 4), 10, 10)
 
         is_event = item.get("kind") == "event"
-        if is_event:
-            # 事件提醒：行最左一根 2px 琥珀竖条，扫一眼就知道"这条带时间"
+        if editing or is_event:
+            # 行最左一根 2px 竖条：
+            #   · 事件提醒 = 琥珀（扫一眼就知道"这条带时间"）
+            #   · 正在编辑 = 紫（有序替换掉琥珀，两种颜色不叠在一起糊成脏色；
+            #     这条本来带不带时间，看右侧药丸仍然一眼可见）
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(251, 191, 36, 190 if not done else 90))
-            p.drawRoundedRect(QRectF(PAD - 3, y + 11, 2, ROW_H - 22), 1, 1)
+            if editing:
+                p.setBrush(QColor(196, 181, 253, 235))
+            else:
+                p.setBrush(QColor(251, 191, 36, 190 if not done else 90))
+            p.drawRoundedRect(QRectF(PAD - 3, y + 10, 2, ROW_H - 20), 1, 1)
 
-        # ---- 复选框 ----
-        cb = QRectF(PAD + 6, y + (ROW_H - 18) / 2.0, 18, 18)
+        # ---- 状态徽章（圆形，兼打勾）----
+        bcy = y + ROW_H / 2.0
+        bcx = PAD + 15.0
         prog = self._check_anim.get(iid, 1.0 if done else 0.0)
         prog = max(0.0, min(1.0, prog))
         if prog < 0.999:
-            hot_cb = part == "check"
+            # 未完成：紫环（hover 整行 = 提亮 + 环内浮出 ✓ 预览）
             p.save()
             p.setOpacity(1.0 - prog)
-            p.setPen(
-                QPen(QColor(196, 181, 253, 225) if hot_cb else QColor(255, 255, 255, 140),
-                     1.5)
-            )
-            p.setBrush(QColor(255, 255, 255, 26 if hot_cb else 15))
-            p.drawRoundedRect(cb, 6, 6)
+            self._badge_open(p, bcx, bcy, BADGE_R, hovered)
             p.restore()
         if prog > 0.001:
+            # 已完成：青实心 + 白勾，prog 就是那 170ms 的勾线进度
             p.save()
             p.setOpacity(prog)
-            # 轻微外发光
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(94, 234, 212, 34))
-            p.drawRoundedRect(cb.adjusted(-2, -2, 2, 2), 8, 8)
-            cgrad = QLinearGradient(cb.topLeft(), cb.bottomRight())
-            cgrad.setColorAt(0.0, QColor("#5EEAD4"))
-            cgrad.setColorAt(1.0, QColor("#38BDF8"))
-            p.setBrush(QBrush(cgrad))
-            p.drawRoundedRect(cb, 6, 6)
-            # 勾：从 A 走到 B 再走到 C，按 prog 逐段画出来
-            ax, ay = cb.center().x() - 3.8, cb.center().y() + 0.1
-            bx, by = cb.center().x() - 1.1, cb.center().y() + 2.8
-            cx2, cy2 = cb.center().x() + 4.0, cb.center().y() - 3.0
-            p.setPen(QPen(QColor(255, 255, 255, 246), 2.0, Qt.SolidLine,
-                          Qt.RoundCap, Qt.RoundJoin))
-            if prog < 0.42:
-                t = prog / 0.42
-                p.drawLine(QPointF(ax, ay),
-                           QPointF(ax + (bx - ax) * t, ay + (by - ay) * t))
-            else:
-                p.drawLine(QPointF(ax, ay), QPointF(bx, by))
-                t = (prog - 0.42) / 0.58
-                p.drawLine(QPointF(bx, by),
-                           QPointF(bx + (cx2 - bx) * t, by + (cy2 - by) * t))
+            self._badge_done(p, bcx, bcy, BADGE_R, prog)
             p.restore()
 
-        # ---- 文本 / 事件药丸 / 删除 ----
+        # ---- 文本 / 右侧小胶囊 / 行尾按钮 ----
+        # 右边界给"铅笔 + ×"两个热区让位（编辑中的行同样留出来，换成「编辑中」胶囊）
         tx = PAD + 34
+        right_edge = PANEL_W - PAD - ROW_BTN_RESERVE
         pill = None
+        cpill = None
+        cur = right_edge
         if is_event:
             pw = self._event_pill_w(item)
-            pill = QRectF(PANEL_W - PAD - 26 - pw, y + (ROW_H - 17) / 2.0, pw, 17)
-            text_right = pill.x() - 8
-        else:
-            text_right = PANEL_W - PAD - 26
+            pill = QRectF(cur - pw, y + (ROW_H - 17) / 2.0, pw, 17)
+            cur = pill.x() - PILL_GAP
+        if str(item.get("carried_from") or ""):
+            cw = self._carried_pill_w(item)
+            cpill = QRectF(cur - cw, y + (ROW_H - CARRIED_PILL_H) / 2.0,
+                           cw, CARRIED_PILL_H)
+            cur = cpill.x()
+        text_right = (cur - 8) if (pill is not None or cpill is not None) else right_edge
         tw = max(20.0, text_right - tx)
 
         f_text = self._font(11)
@@ -1573,9 +1972,53 @@ class TodoPanel(QWidget):
                       QFont.DemiBold, 0.1, width=pill.width(),
                       align=Qt.AlignHCenter, height=17, num=True)
 
-        if hovered:
-            cx = PANEL_W - PAD - 12
+        if cpill is not None:
+            # 「↷ 顺延」：这条是从别的日期推过来的。图标 + 文字都在，不能只写两个字。
+            # 已完成的行降透明度（状态已经不重要了，别抢眼）。
+            ink = QColor(252, 211, 77, 235 if not done else 140)
+            p.setPen(QPen(QColor(251, 191, 36, 110 if not done else 62), 1))
+            p.setBrush(QColor(251, 191, 36, 12 if not done else 5))
+            p.drawRoundedRect(cpill, 8.5, 8.5)
+            self._carry_icon(
+                p, cpill.x() + CARRIED_PAD + CARRIED_ICON_W / 2.0,
+                cpill.center().y(), 9.5, ink,
+            )
+            self._txt(
+                p, cpill.x() + CARRIED_PAD + CARRIED_ICON_W + CARRIED_GAP,
+                cpill.y(), "顺延", 9, ink, QFont.DemiBold, 0.1,
+                width=cpill.width() - CARRIED_PAD * 2 - CARRIED_ICON_W - CARRIED_GAP,
+                height=CARRIED_PILL_H,
+            )
+
+        if editing:
+            # 行尾「编辑中」胶囊：顶掉 hover 才出现的铅笔 / ×（三个东西挤在 52px 里
+            # 会糊成一团）。要删正在编辑的这条：右键菜单，或先 Esc 再点 ×。
+            chip_w = 42.0
+            chip = QRectF(
+                PANEL_W - PAD - ROW_BTN_RESERVE + (ROW_BTN_RESERVE - chip_w) / 2.0,
+                y + (ROW_H - 16) / 2.0, chip_w, 16,
+            )
+            p.setPen(QPen(QColor(196, 181, 253, 150), 1))
+            p.setBrush(QColor(167, 139, 250, 62))
+            p.drawRoundedRect(chip, 8, 8)
+            self._txt(p, chip.x(), chip.y(), "编辑中", 8, QColor("#EDE9FE"),
+                      QFont.DemiBold, 0.2, width=chip.width(),
+                      align=Qt.AlignHCenter, height=chip.height())
+        elif hovered:
             cy = y + ROW_H / 2.0
+            # ---- 铅笔（编辑）：紫色系 ----
+            ecx = PANEL_W - PAD - ROW_BTN_W - ROW_BTN_W / 2.0
+            hot_edit = part == "edit"
+            if hot_edit:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(167, 139, 250, 46))
+                p.drawEllipse(QPointF(ecx, cy), 9, 9)
+            self._pencil(
+                p, ecx, cy,
+                QColor(221, 214, 254, 255) if hot_edit else QColor(255, 255, 255, 104),
+            )
+            # ---- ×（删除）：玫瑰色 ----
+            cx = PANEL_W - PAD - ROW_BTN_W / 2.0
             hot_del = part == "del"
             if hot_del:
                 p.setPen(Qt.NoPen)
@@ -1590,6 +2033,31 @@ class TodoPanel(QWidget):
             p.drawLine(QPointF(cx - 3.4, cy - 3.4), QPointF(cx + 3.4, cy + 3.4))
             p.drawLine(QPointF(cx + 3.4, cy - 3.4), QPointF(cx - 3.4, cy + 3.4))
 
+    @staticmethod
+    def _pencil(p: QPainter, cx: float, cy: float, color: QColor) -> None:
+        """一支斜着的铅笔（1.4px 圆头线段）：笔身 + 笔尖 + 橡皮那道箍。
+
+        局部坐标 (u 沿笔身, v 垂直笔身)，笔身 45° 斜放，整体约 12x11。
+        """
+        k = 0.70710678
+        s = 4.6            # 半长
+        t = 2.0            # 半宽
+
+        def pt(u: float, v: float) -> QPointF:
+            return QPointF(cx + (u + v) * k, cy + (v - u) * k)
+
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(color, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(pt(s, -t))
+        path.lineTo(pt(-s + 2.4, -t))
+        path.lineTo(pt(-s, 0.0))
+        path.lineTo(pt(-s + 2.4, t))
+        path.lineTo(pt(s, t))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(pt(s - 1.9, -t), pt(s - 1.9, t))
+
     # ---------------------------------------------------------------- 底部输入区
 
     def _paint_composer(self, p: QPainter) -> None:
@@ -1598,12 +2066,13 @@ class TodoPanel(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 16), 1))
         p.drawLine(QPointF(PAD, comp_top), QPointF(PANEL_W - PAD, comp_top))
 
-        input_top = comp_top + 10
+        input_top = comp_top + 8
         frame_w = PANEL_W - 2 * PAD - 40
         fr = QRectF(PAD, input_top, frame_w, INPUT_H)
 
         now = time.monotonic()
-        focused = self._edit.hasFocus()
+        # 编辑态下输入框必须看起来是"活的"：就算窗口没激活/离屏渲染，也按聚焦样式画
+        focused = self._edit.hasFocus() or bool(self._edit_id)
         flashing = now < self._flash_until
         if flashing:
             border = QColor(251, 113, 133, 220)
@@ -1622,15 +2091,20 @@ class TodoPanel(QWidget):
         p.setBrush(bg)
         p.drawRoundedRect(fr, 11, 11)
 
-        # + 按钮：紫→粉渐变圆形
+        # 右下圆按钮：新增时是紫色 +（紫→粉），编辑态换成青色 ✓（青→天蓝，和完成态一套）
         ab = self._rect_add()
         hot_add = self._hit_kind == "add"
+        editing = bool(self._edit_id)
         if hot_add:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(167, 139, 250, 44))
+            p.setBrush(QColor(94, 234, 212, 44) if editing
+                      else QColor(167, 139, 250, 44))
             p.drawEllipse(ab.center(), 19, 19)
         agrad = QLinearGradient(ab.topLeft(), ab.bottomRight())
-        if hot_add:
+        if editing:
+            agrad.setColorAt(0.0, QColor("#7FF0DF") if hot_add else QColor("#5EEAD4"))
+            agrad.setColorAt(1.0, QColor("#7DD3FC") if hot_add else QColor("#38BDF8"))
+        elif hot_add:
             agrad.setColorAt(0.0, QColor("#C4B5FD"))
             agrad.setColorAt(1.0, QColor("#F9A8D4"))
         else:
@@ -1639,13 +2113,19 @@ class TodoPanel(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QBrush(agrad))
         p.drawEllipse(ab.center(), 16, 16)
-        p.setPen(QPen(QColor(255, 255, 255, 245), 1.8, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(QColor(255, 255, 255, 245), 1.9 if editing else 1.8,
+                      Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         acx, acy = ab.center().x(), ab.center().y()
-        p.drawLine(QPointF(acx - 5, acy), QPointF(acx + 5, acy))
-        p.drawLine(QPointF(acx, acy - 5), QPointF(acx, acy + 5))
+        if editing:
+            # ✓ 保存
+            p.drawLine(QPointF(acx - 5.2, acy + 0.2), QPointF(acx - 1.6, acy + 4.0))
+            p.drawLine(QPointF(acx - 1.6, acy + 4.0), QPointF(acx + 5.4, acy - 4.2))
+        else:
+            p.drawLine(QPointF(acx - 5, acy), QPointF(acx + 5, acy))
+            p.drawLine(QPointF(acx, acy - 5), QPointF(acx, acy + 5))
 
         # 模式切换：待办 / 提醒
-        mode_top = comp_top + 54
+        mode_top = comp_top + 48
         for i, (key, label) in enumerate((("todo", "待办"), ("event", "提醒"))):
             r = self._rect_mode(i)
             selected = self._mode == key
@@ -1671,8 +2151,8 @@ class TodoPanel(QWidget):
                       QColor(255, 255, 255, 140), QFont.Normal, 0.2,
                       width=140, height=20)
 
-        # 最底一行：左侧提示（错误 > 复制反馈 > 默认），右侧「复制本周 / 复制该周」药丸
-        hint_top = comp_top + 82
+        # 最底一行：左侧提示（错误 > 复制反馈 > 编辑提示 > 默认），右侧「复制本周 / 复制该周」药丸
+        hint_top = self._hint_top()
         cr = self._rect_copy_week()
         hint_w = max(80.0, cr.x() - PAD - 8)
         if self._err_text:
@@ -1681,8 +2161,17 @@ class TodoPanel(QWidget):
         elif self._note_text:
             self._txt(p, PAD, hint_top, self._note_text, 8.5, self._note_color,
                       QFont.Medium, 0.15, width=hint_w, height=12)
+        elif self._edit_id:
+            # 编辑态提示：按可用宽度逐级收短，绝不顶到右侧「复制本周/复制该周」上
+            msg = "正在编辑 · 回车保存 · Esc 取消"
+            if self._text_w(msg, 8.5, spacing=0.15) > hint_w:
+                msg = "正在编辑 · 回车保存"
+            if self._text_w(msg, 8.5, spacing=0.15) > hint_w:
+                msg = "正在编辑"
+            self._txt(p, PAD, hint_top, msg, 8.5, QColor(196, 181, 253, 215),
+                      QFont.Medium, 0.15, width=hint_w, height=12)
         else:
-            self._txt(p, PAD, hint_top, "回车添加 · 点方框打勾 · 右键更多", 8.5,
+            self._txt(p, PAD, hint_top, "回车添加 · 点文字打勾 · 右键更多", 8.5,
                       HINT, QFont.Normal, 0.15, width=hint_w, height=12)
 
         hot_copy = self._hit_kind == "copy_week"

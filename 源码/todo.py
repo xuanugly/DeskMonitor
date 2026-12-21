@@ -10,7 +10,7 @@
         "2026-12-17": [
           {"id": "t-1765...", "text": "写周报", "done": false,
            "kind": "todo", "time": "", "created": 1765...,
-           "done_at": 0, "notified": false}
+           "done_at": 0, "notified": false, "carried_from": ""}
         ]
       },
       "meta": {"yesterday_reminded": "2026-12-17",
@@ -19,6 +19,9 @@
 
 - `kind`：`"todo"` 普通待办 / `"event"` 事件提醒（可带 `time: "HH:MM"`，
   空串表示"当天提醒 / 全天"）。
+- `carried_from`：这条是从哪一天顺延过来的（`YYYY-MM-DD`，空串 = 原本就在这天）。
+  只是"出身标记"，不参与任何提醒/统计逻辑，面板拿它画一枚「顺延」徽章。
+  旧数据没有这个字段，读进来一律补 `""`。
 - 日期键一律用本地日期 `YYYY-MM-DD`（用户说的"昨天/今天"是按本地时区算的）。
 
 两条硬约束（面板每 16ms 就可能重绘一次）：
@@ -226,6 +229,10 @@ def _sanitize(raw) -> dict:
                     while iid in seen:
                         iid = _new_id()
                 seen.add(iid)
+                # 顺延出身：只认合法日期，缺失/脏值一律当"不是顺延过来的"
+                cf = it.get("carried_from")
+                if not isinstance(cf, str) or not _valid_day_key(cf):
+                    cf = ""
                 items.append(
                     {
                         "id": iid,
@@ -236,6 +243,7 @@ def _sanitize(raw) -> dict:
                         "created": _as_float(it.get("created"), time.time()),
                         "done_at": _as_float(it.get("done_at"), 0.0),
                         "notified": bool(it.get("notified")),
+                        "carried_from": cf,
                     }
                 )
             if items:
@@ -358,6 +366,7 @@ def add(day: str, text: str, kind: str = "todo", time: str = "") -> dict:
         "created": _time_now(),
         "done_at": 0.0,
         "notified": False,
+        "carried_from": "",
     }
     arr = data["days"].setdefault(day, [])
     # 同毫秒并发添加也没事：id 冲突就重摇
@@ -395,8 +404,98 @@ def delete(day: str, item_id: str) -> bool:
     return True
 
 
+def _now_hm() -> str:
+    """当前本地时间 HH:MM。
+
+    单独抽出来是为了避开 `edit()` 形参 `time` 对模块名的遮蔽：模块级函数里
+    的 `time` 仍然是 time 模块，而 `edit()` 内部不能直接写 `time.strftime`。
+    """
+    return time.strftime("%H:%M", time.localtime(_time_now()))
+
+
+def edit(
+    day: str,
+    item_id: str,
+    text: str | None = None,
+    kind: str | None = None,
+    time: str | None = None,
+) -> dict | None:
+    """改一条已有的内容 / 类型 / 时间。找不到条目返回 None。
+
+    参数为 None 表示「这一项不动」。三条硬约束：
+
+      1. **只改内容层**：`id` / `done` / `created` / `done_at` / `notified`
+         不因为改文字而变 —— 编辑一条已完成的，它还是完成态；完成时间、创建
+         时间也不动（否则排序和统计会莫名跳动）。
+      2. **最终类型不是提醒就没有时间**：`kind == "todo"` 时 `time` 一律置空，
+         不留下一个"看不见的 14:30"。
+      3. **`notified` 只在"时间往后挪"时复位**：改完是提醒、有 HH:MM、并且
+         那个时间点还没到（晚于此刻），且类型或时间确实变了 → 复位成 False，
+         让它在新的时间点能再提醒一次。其余情况保留原值：
+           · 只改文字不该重复弹窗；
+           · 改到一个已经过去的时间点不该立刻补弹；
+           · 待办 ↔ 提醒 但没给时间同理。
+    没有实际变化（文本 / 类型 / 时间都没变）时不写盘，直接返回当前副本。
+
+    校验失败抛 ValueError（和 add 一致）：空文本、非法类型、非法时间。
+    """
+    if not _valid_day_key(day):
+        # 和 toggle / delete 一致：日期不合法当作"找不到"，返回 None 不抛异常
+        return None
+    data = load()
+    arr, idx = _find(data, day, item_id)
+    if idx < 0:
+        return None
+    it = arr[idx]
+
+    old_text = it.get("text", "") or ""
+    old_kind = it.get("kind") if it.get("kind") in ("todo", "event") else "todo"
+    old_time = it.get("time", "") or ""
+    if old_kind != "event":
+        old_time = ""
+
+    new_text = old_text
+    if text is not None:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("内容不能为空")
+        new_text = text.strip()[:TEXT_MAX]
+
+    new_kind = old_kind
+    if kind is not None:
+        if kind not in ("todo", "event"):
+            raise ValueError("类型只能是待办或提醒")
+        new_kind = kind
+
+    new_time = old_time
+    if time is not None:
+        new_time = normalize_time(time) if new_kind == "event" else ""
+    if new_kind != "event":
+        new_time = ""                      # 不是提醒就没有时间这一说
+
+    kind_changed = new_kind != old_kind
+    time_changed = new_time != old_time
+    if new_text == old_text and not kind_changed and not time_changed:
+        return dict(it)                    # 什么都没变：不写盘、不动 notified
+
+    it["text"] = new_text
+    it["kind"] = new_kind
+    it["time"] = new_time
+    if (
+        new_kind == "event"
+        and new_time
+        and (kind_changed or time_changed)
+        and new_time > _now_hm()
+    ):
+        it["notified"] = False             # 挪到未来 → 到那个点还能再提醒一次
+    save()
+    return dict(it)
+
+
 def move(day: str, item_id: str, to_day: str = "") -> bool:
-    """把一条顺延到另一天（默认次日），追加到目标日末尾。"""
+    """把一条顺延到另一天（默认次日），追加到目标日末尾。
+
+    顺延过去的条目记下出身（`carried_from = day`），面板据它画「顺延」徽章。
+    """
     _check_day(day)
     if not to_day:
         to_day = shift_day(day, 1)
@@ -410,6 +509,7 @@ def move(day: str, item_id: str, to_day: str = "") -> bool:
     item = arr.pop(idx)
     if not arr:
         data["days"].pop(day, None)
+    item["carried_from"] = day
     data["days"].setdefault(to_day, []).append(item)
     save()
     return True
@@ -419,7 +519,8 @@ def carry_over(from_day: str, to_day: str) -> int:
     """把 from_day 所有未完成项按原顺序追加到 to_day，已完成项留在原处。
 
     返回移动的条数。保留每条的 kind / time / created 原值（一条带时间的提醒
-    顺延过来仍是提醒，只是日期变了）。
+    顺延过来仍是提醒，只是日期变了）；另外给每条记上 `carried_from = from_day`，
+    好让面板在行上标一枚「顺延」徽章（用户反馈："顺延"原来在行上完全看不见）。
     """
     _check_day(from_day)
     _check_day(to_day)
@@ -437,6 +538,8 @@ def carry_over(from_day: str, to_day: str) -> int:
         data["days"][from_day] = staying
     else:
         data["days"].pop(from_day, None)
+    for it in moving:
+        it["carried_from"] = from_day
     data["days"].setdefault(to_day, []).extend(moving)
     save()
     return len(moving)
